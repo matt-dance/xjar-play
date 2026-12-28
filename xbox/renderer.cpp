@@ -37,7 +37,7 @@ struct alignas(16) DirectConstants {
     float warpLens[4];
     float warpV2[4];
 };
-static_assert(sizeof(DirectConstants) == 112);
+static_assert(sizeof(DirectConstants) == 96);
 
 struct alignas(16) UpscaleConstants {
     float inputSize[2];
