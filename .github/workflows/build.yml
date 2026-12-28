@@ -46,6 +46,7 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           key: uwp-nightly
+          cache-on-failure: true
 
       - name: Build xjar_core.lib for x86_64-uwp-windows-msvc
         run: |
@@ -92,15 +93,15 @@ jobs:
         run: |
           $coreLib = (Resolve-Path "target\x86_64-uwp-windows-msvc\release\xjar_core.lib").Path -replace '\\', '/'
           cmake -S . -B build -G "Visual Studio 17 2022" -A x64 `
-            -DCMAKE_SYSTEM_NAME=WindowsStore `
-            -DCMAKE_SYSTEM_VERSION=10.0.26100.0 `
-            -DCMAKE_VS_WINDOWS_TARGET_PLATFORM_MIN_VERSION=10.0.17763.0 `
+            "-DCMAKE_SYSTEM_NAME=WindowsStore" `
+            "-DCMAKE_SYSTEM_VERSION=10.0.26100.0" `
+            "-DCMAKE_VS_WINDOWS_TARGET_PLATFORM_MIN_VERSION=10.0.17763.0" `
             "-DAPPX_VERSION=0.0.${{ github.run_number }}.0" `
             "-DXJAR_CORE_LIB=$coreLib" `
             "-DCMAKE_TOOLCHAIN_FILE=$env:VCPKG_INSTALLATION_ROOT/scripts/buildsystems/vcpkg.cmake" `
-            -DVCPKG_TARGET_TRIPLET=x64-uwp-release `
+            "-DVCPKG_TARGET_TRIPLET=x64-uwp-release" `
             "-DVCPKG_OVERLAY_TRIPLETS=$PWD/triplets" `
-            -DVCPKG_MANIFEST_INSTALL=OFF `
+            "-DVCPKG_MANIFEST_INSTALL=OFF" `
             "-DVCPKG_INSTALLED_DIR=$PWD/vcpkg_installed"
           if ($LASTEXITCODE) { exit 1 }
 
