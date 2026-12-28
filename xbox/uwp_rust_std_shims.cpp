@@ -26,7 +26,7 @@ LONG WINAPI stubNtCreateNamedPipeFile(
 } // namespace
 
 extern "C" {
-const void* const __imp_NtSetInformationFile = reinterpret_cast<const void*>(&stubNtSetInformationFile);
-const void* const __imp_QueryDosDeviceW = reinterpret_cast<const void*>(&stubQueryDosDeviceW);
-const void* const __imp_NtCreateNamedPipeFile = reinterpret_cast<const void*>(&stubNtCreateNamedPipeFile);
+void* __imp_NtSetInformationFile = reinterpret_cast<void*>(&stubNtSetInformationFile);
+void* __imp_QueryDosDeviceW = reinterpret_cast<void*>(&stubQueryDosDeviceW);
+void* __imp_NtCreateNamedPipeFile = reinterpret_cast<void*>(&stubNtCreateNamedPipeFile);
 }
