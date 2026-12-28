@@ -1,0 +1,10 @@
+[package]
+name = "windows-link"
+version = "0.2.1"
+edition = "2021"
+license = "MIT OR Apache-2.0"
+description = "Linking for Windows (XJAR Play UWP patch routing target_vendor = \"uwp\" through WindowsApp.lib)"
+
+[lib]
+name = "windows_link"
+path = "src/lib.rs"

@@ -61,3 +61,7 @@ opt-level = 2
 opt-level = 2
 [profile.dev.package.nightjar-desktop-ui]
 opt-level = 2
+
+[patch.crates-io]
+windows-link = { path = "rust/vendor/windows-link" }
+windows-targets = { path = "rust/vendor/windows-targets" }
