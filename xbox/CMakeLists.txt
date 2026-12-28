@@ -46,6 +46,7 @@ add_executable(XJAR WIN32
     audio_output.cpp
     ui_sounds.cpp
     native_keyboard.cpp
+    uwp_rust_std_shims.cpp
     ${CMAKE_CURRENT_BINARY_DIR}/Package.appxmanifest
     ${LOGOS}
     ${SOUNDS}

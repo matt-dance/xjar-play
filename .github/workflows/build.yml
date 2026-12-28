@@ -50,7 +50,7 @@ jobs:
 
       - name: Build xjar_core.lib for x86_64-uwp-windows-msvc
         run: |
-          $env:XJAR_VERSION = "0.0.${{ github.run_number }}.0"
+          $env:XJAR_VERSION = "0.1.0-xbox"
           cargo +nightly build -Z build-std=std,panic_abort --target x86_64-uwp-windows-msvc --release -p xjar-core
           if ($LASTEXITCODE) { exit 1 }
           $lib = Resolve-Path "target\x86_64-uwp-windows-msvc\release\xjar_core.lib"
