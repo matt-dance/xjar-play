@@ -1,0 +1,14 @@
+/target/
+/build/
+/out/
+/upload/
+/vcpkg_installed/
+/.vcpkg-cache/
+*.msix
+*.appx
+*.pfx
+*.map
+*.log
+*.log.prev
+.DS_Store
+Thumbs.db

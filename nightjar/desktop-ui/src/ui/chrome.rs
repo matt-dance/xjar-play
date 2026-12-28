@@ -1,0 +1,722 @@
+//! What every page stands in: the bar with the destinations, Search and the PC picker, the same on every
+//! page. A phone has its destinations at the bottom and iPhone Duo in a rail (`tabs`).
+
+use super::design_tokens as t;
+use super::frame::{self, Form};
+use super::glass;
+use super::*;
+use egui::Shape;
+
+mod back;
+mod head;
+mod hints;
+mod tabs;
+mod tools;
+pub(super) use tools::pc_dot;
+
+/// A button of the bar, square.
+pub(crate) const BACK_SIZE: f32 = t::SIZE_TOUCH_MIN;
+/// How far a quiet icon button reaches past what it lines up with: its glyph stands in the middle.
+pub(super) const ICON_OVERHANG: f32 = 13.0;
+/// How far a page scrolls under the bar before the bar needs a ground of its own.
+pub(super) const GROUND_FROM: f32 = 8.0;
+/// Between the bar's groups, and between a phone's Back and its page's title: a ring around one stays clear
+/// of the next.
+const GAP: f32 = 12.0;
+const DEST_GAP: f32 = 2.0;
+const DEST_FONT: f32 = 15.0;
+const DEST_ICON: f32 = 20.0;
+
+/// A destination of the launcher: what its bar shows, start to end.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Place {
+    Games,
+    /// The selected PC's workstation, while it offers one.
+    Work,
+    Pcs,
+    Settings,
+}
+
+impl Place {
+    /// Its name in English: the bar translates it, and it is what the button is known by.
+    pub(super) const fn name(self) -> &'static str {
+        match self {
+            Self::Games => en("Games"),
+            Self::Work => en("Work"),
+            Self::Pcs => en("PCs"),
+            Self::Settings => en("Settings"),
+        }
+    }
+
+    const fn icon(self) -> Icon {
+        match self {
+            Self::Games => Icon::Gamepad,
+            Self::Work => Icon::Work,
+            Self::Pcs => Icon::Monitor,
+            Self::Settings => Icon::Sliders,
+        }
+    }
+
+    pub(super) fn id(self) -> Id {
+        Id::unique(("nav", self.name()))
+    }
+
+    pub(super) fn focus_key(self) -> String {
+        format!("top-{}", self.name())
+    }
+}
+
+/// How the bar's parts share its width.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) struct Fit {
+    /// Search is a field with its shortcut, not an icon.
+    pub field: bool,
+    /// "Nightjar" stands beside the mark.
+    pub name: bool,
+    /// Every destination has its icon.
+    pub icons: bool,
+    /// What the PC picker may take.
+    pub picker: f32,
+    /// Every destination has its word; without, only the current one, and all have their icons.
+    pub words: bool,
+}
+
+/// The widths the bar's parts take when nothing is left out.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct Parts<'a> {
+    /// The mark and the air after the brand.
+    pub mark: f32,
+    /// The name beside the mark, with its gap.
+    pub name: f32,
+    /// Each destination's word, the icon before it with its gap, and the air at both its sides.
+    pub words: &'a [f32],
+    pub icon: f32,
+    pub pads: f32,
+    /// Which destination is the current one.
+    pub current: Option<usize>,
+    pub field: f32,
+    pub picker: f32,
+    /// Split screen's button beside the picker, with the gap before it; 0 where it is not offered.
+    pub split: f32,
+    /// Help and Quit, with the gap before them.
+    pub tools: f32,
+}
+
+/// Only a window this wide has the search as a field in its bar.
+const FIELD_FROM: f32 = 1100.0;
+
+/// The least of the picker: its dot and its chevron.
+pub(super) const PICKER_LEAST: f32 = 62.0;
+
+/// What a bar `room` wide keeps. It drops what is said twice first: Search folds to its icon, the name
+/// beside the mark goes, the destinations give up their icons, then the picker cuts its PC's name. Only a
+/// window too narrow for all their words shows the destinations as icons.
+pub(super) fn fit(parts: &Parts<'_>, room: f32, field_offered: bool) -> Fit {
+    let used = |fit: Fit| {
+        let places: f32 = (0..parts.words.len())
+            .map(|n| parts.pads + place_width(parts, fit, n))
+            .sum();
+        parts.mark
+            + if fit.name { parts.name } else { 0.0 }
+            + places
+            + parts.words.len().saturating_sub(1) as f32 * DEST_GAP
+            + GAP
+            + if fit.field { parts.field } else { BACK_SIZE }
+            + if fit.picker > 0.0 {
+                GAP + fit.picker
+            } else {
+                0.0
+            }
+            + parts.split
+            + parts.tools
+    };
+    let cut_picker = |fit: Fit| {
+        let over = (used(fit) - room).max(0.0);
+        let least = PICKER_LEAST.min(fit.picker);
+        Fit {
+            picker: (fit.picker - over).max(least),
+            ..fit
+        }
+    };
+    let mut fit = Fit {
+        field: field_offered,
+        name: true,
+        icons: true,
+        picker: parts.picker,
+        words: true,
+    };
+    if used(fit) > room {
+        fit.field = false;
+    }
+    if used(fit) > room {
+        fit.name = false;
+    }
+    if used(fit) > room {
+        fit.icons = false;
+    }
+    let cut = cut_picker(fit);
+    if used(cut) <= room + 0.5 {
+        return cut;
+    }
+    cut_picker(Fit {
+        icons: true,
+        words: false,
+        ..fit
+    })
+}
+
+/// How wide a destination is between its sides: its icon, its word, or both.
+fn place_width(parts: &Parts<'_>, fit: Fit, n: usize) -> f32 {
+    let worded = fit.words || parts.current == Some(n);
+    let icon = if fit.icons { parts.icon } else { 0.0 };
+    let width = match (fit.icons, worded) {
+        (_, true) => icon + parts.words[n],
+        (true, false) => DEST_ICON,
+        (false, false) => 0.0,
+    };
+    // A short word alone is still as wide as a finger needs.
+    width.max(BACK_SIZE - parts.pads)
+}
+
+pub(super) fn measure(ui: &Ui, text: &str, font: egui::FontId) -> f32 {
+    ui.painter()
+        .layout_no_wrap(text.to_owned(), font, Color32::WHITE)
+        .size()
+        .x
+}
+
+/// Whether Home offers split screen: on a computer (`split_screen::OFFERED`, and not in the LG TV app,
+/// which has one stream), with a paired PC for each side.
+fn splits_screen(tv: bool, view: &View<'_>) -> bool {
+    super::split_screen::OFFERED
+        && !tv
+        && view.hosts.list.iter().filter(|h| h.paired()).count() >= 2
+}
+
+/// The layer of the bar over every page.
+fn bar_layer() -> egui::LayerId {
+    egui::LayerId::new(egui::Order::Middle, Id::unique("top-bar"))
+}
+
+fn sense(blocked: bool) -> Sense {
+    if blocked {
+        Sense::hover()
+    } else {
+        Sense::click()
+    }
+}
+
+/// The neutral ground of the current destination, gliding from one to the next.
+/// `slid` is how far the bar itself is up, which the mark follows at once.
+fn paint_mark(ui: &Ui, key: Id, rect: Rect, slid: f32, r: f32) {
+    let ctx = ui.ctx();
+    let along = |salt: &str, at: f32| spring::glide(ctx, key.with(salt), at);
+    let rect = rect.translate(vec2(0.0, slid));
+    let rect = Rect::from_min_max(
+        pos2(along("left", rect.left()), along("top", rect.top())),
+        pos2(along("right", rect.right()), along("bottom", rect.bottom())),
+    )
+    .translate(vec2(0.0, -slid));
+    let mut out = Vec::new();
+    Tone::Selected.paint(&mut out, ctx, rect, r);
+    ui.painter().extend(out);
+}
+
+/// `ground` in the page's colour, so nothing beneath it shows, and a fade below it.
+pub(super) fn lay_ground(painter: &egui::Painter, ground: Rect) {
+    const FADE: f32 = 16.0;
+    let canvas = frame::canvas(painter.ctx());
+    painter.rect_filled(ground, 0.0, canvas);
+    let mut fade = egui::epaint::Mesh::default();
+    for (y, color) in [
+        (ground.bottom(), canvas),
+        (ground.bottom() + FADE, Color32::TRANSPARENT),
+    ] {
+        fade.colored_vertex(pos2(ground.left(), y), color);
+        fade.colored_vertex(pos2(ground.right(), y), color);
+    }
+    fade.add_triangle(0, 1, 2);
+    fade.add_triangle(1, 3, 2);
+    painter.add(fade);
+}
+
+impl Launcher {
+    /// The destinations, start to end.
+    pub(super) fn places(&self) -> Vec<Place> {
+        let work = self.work_offer.map(|_| Place::Work);
+        [
+            Some(Place::Games),
+            work,
+            Some(Place::Pcs),
+            Some(Place::Settings),
+        ]
+        .into_iter()
+        .flatten()
+        .collect()
+    }
+
+    /// The destination this page belongs to. Help and split screen belong to none: each has a button
+    /// of its own.
+    pub(super) fn place(&self) -> Option<Place> {
+        match self.screen {
+            Screen::Home | Screen::Apps(_) if self.work_host.is_some() => Some(Place::Work),
+            Screen::Home | Screen::AllGames | Screen::Game { .. } | Screen::Apps(_) => {
+                Some(Place::Games)
+            }
+            Screen::Hosts | Screen::HostDetails(_) | Screen::Files(_) => Some(Place::Pcs),
+            Screen::Help | Screen::SplitScreen => None,
+            _ => Some(Place::Settings),
+        }
+    }
+
+    /// The ground under what is fixed on top once the page has scrolled beneath it: the bar, on a phone its
+    /// status bar. It fades out below, and is drawn on the page's own layer after the page: the bar is over
+    /// it, the page and its focus ring under it.
+    pub(super) fn paint_ground(&self, page: &Ui) {
+        let ctx = page.ctx();
+        // Nothing passes beneath a bar that goes with the page.
+        if frame::bar_slides(ctx) {
+            return;
+        }
+        let end = if Form::of(ctx) == Form::Phone {
+            safe_area::safe_area(ctx).top
+        } else {
+            frame::bar_end(ctx)
+        };
+        if self.page_scrolled <= GROUND_FROM || end <= 0.0 {
+            return;
+        }
+        let screen = ctx.content_rect();
+        let ground = screen.with_max_y(screen.top() + end);
+        lay_ground(&ctx.layer_painter(page.layer_id()), ground);
+    }
+
+    /// The bar, in an area above the page: the page scrolls beneath it, and the pointer and the focus
+    /// reach it first. It has no ground of its own until something is under it. A phone has none: its
+    /// destinations are at the bottom, and what its pages have on top is their own.
+    pub(super) fn top_bar(
+        &mut self,
+        page: &mut Ui,
+        view: &View<'_>,
+        logo: egui::TextureId,
+        blocked: bool,
+        commands: &mut Vec<Command>,
+    ) {
+        let ctx = page.ctx().clone();
+        let screen = ctx.content_rect();
+        let form = Form::of(&ctx);
+        self.search_in_bar = false;
+        if !blocked
+            && !ctx.text_edit_focused()
+            && ctx.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, Key::K))
+        {
+            self.open_search();
+        }
+        if form == Form::Phone {
+            return;
+        }
+        let (left, right) = frame::margins(&ctx);
+        let band = frame::bar_band(&ctx);
+        let bar = Rect::from_min_max(
+            pos2(screen.left() + left, screen.top() + band.min),
+            pos2(
+                (screen.right() - right).max(screen.left() + left + 120.0),
+                screen.top() + band.max,
+            ),
+        )
+        .translate(vec2(0.0, -self.bar_slid(&ctx)));
+        egui::Area::new(Id::unique("top-bar"))
+            .accessibility_parent(page.unique_id())
+            .order(egui::Order::Middle)
+            .fixed_pos(bar.min)
+            .constrain(false)
+            .show(&ctx, |ui| {
+                if blocked {
+                    ui.visuals_mut().disabled_alpha = 1.0;
+                    ui.disable();
+                }
+                ui.set_min_size(bar.size());
+                self.wide_bar(ui, bar, form, view, logo, blocked, commands);
+            });
+    }
+
+    /// How far the bar is up with the page. It keeps its place over the page's first row wherever that is, so
+    /// Up never finds it before a row in between.
+    fn bar_slid(&self, ctx: &egui::Context) -> f32 {
+        if frame::bar_slides(ctx) {
+            self.page_scrolled
+        } else {
+            0.0
+        }
+    }
+
+    /// The row on top of a phone's Games and Work, which scrolls with them: the PC picker at the start, Search
+    /// at the end, then Quit where the window may have no button of its own for it. `top` is where the window
+    /// starts on the page.
+    pub(super) fn phone_row(&mut self, ui: &mut Ui, view: &View<'_>, top: f32) {
+        if Form::of(ui.ctx()) != Form::Phone || view.hosts.list.is_empty() {
+            return;
+        }
+        let bar = self.phone_top(ui, top);
+        let mut end = bar.right();
+        let quit = self.quits_here().then(|| {
+            end += ICON_OVERHANG;
+            let rect = square(end, bar);
+            end = rect.left();
+            rect
+        });
+        let search = square(end, bar);
+        let split = splits_screen(self.tv, view);
+        let split_w = if split { GAP + bar.height() } else { 0.0 };
+        let room = search.left() - GAP - bar.left() - split_w;
+        let width = self.picker_width(ui, view).min(room);
+        let picker = Rect::from_min_size(bar.min, vec2(width, bar.height()));
+        self.pc_picker(ui, picker, view);
+        if split {
+            self.split_button(ui, square(picker.right() + split_w, bar));
+        }
+        self.search_button(ui, search, false);
+        if let Some(rect) = quit {
+            self.quit_button(ui, rect);
+        }
+    }
+
+    /// The row on top of a phone's page.
+    fn phone_top(&self, ui: &Ui, top: f32) -> Rect {
+        let band = frame::bar_band(ui.ctx());
+        let page = ui.max_rect();
+        Rect::from_min_max(
+            pos2(page.left(), top + band.min),
+            pos2(page.right(), top + band.max),
+        )
+    }
+
+    /// Search at the end of the top row of a phone's page below the top level.
+    pub(super) fn phone_search(&mut self, ui: &mut Ui, top: f32) {
+        let row = self.phone_top(ui, top);
+        self.search_button(ui, square(row.right(), row), false);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn wide_bar(
+        &mut self,
+        ui: &mut Ui,
+        bar: Rect,
+        form: Form,
+        view: &View<'_>,
+        logo: egui::TextureId,
+        blocked: bool,
+        commands: &mut Vec<Command>,
+    ) {
+        let low = form.is_low();
+        let narrow = frame::is_narrow(ui.ctx());
+        let (mark, name_font, name_gap, after) = if low {
+            (26.0, bold(17.0), 8.0, 16.0)
+        } else if narrow {
+            (30.0, bold(19.0), 10.0, 8.0)
+        } else {
+            (30.0, bold(19.0), 10.0, 24.0)
+        };
+        // High contrast sets the current destination bold. All of them keep the room for it, so nothing moves.
+        let dest_font = |on: bool| {
+            if on && high_contrast() {
+                bold(DEST_FONT)
+            } else {
+                semibold(DEST_FONT)
+            }
+        };
+        let (pad, icon_gap) = if low { (12.0, 8.0) } else { (14.0, 9.0) };
+        // iPhone Duo has its destinations in the rail.
+        let places = if safe_area::duo(ui.ctx()).is_some() {
+            Vec::new()
+        } else {
+            self.places()
+        };
+        let current = places.iter().position(|p| Some(*p) == self.place());
+        let words: Vec<f32> = places
+            .iter()
+            .map(|p| measure(ui, tr(p.name()), dest_font(true)))
+            .collect();
+        // With no PC yet there is nothing to find or to pick.
+        let pcs = !view.hosts.list.is_empty();
+        let help = !self.tv && !self.ios;
+        let quit = self.quits_here();
+        let quiet = f32::from(u8::from(help) + u8::from(quit));
+        let parts = Parts {
+            mark: mark + after,
+            name: name_gap + measure(ui, "Nightjar", name_font.clone()),
+            words: &words,
+            icon: DEST_ICON + icon_gap,
+            pads: 2.0 * pad,
+            current,
+            field: if pcs { tools::FIELD_W } else { 0.0 },
+            picker: if pcs {
+                self.picker_width(ui, view)
+            } else {
+                0.0
+            },
+            split: if splits_screen(self.tv, view) {
+                GAP + bar.height()
+            } else {
+                0.0
+            },
+            tools: if quiet > 0.0 {
+                GAP / 2.0 + quiet * BACK_SIZE - ICON_OVERHANG
+            } else {
+                0.0
+            },
+        };
+        let field = !low && pcs && ui.ctx().content_rect().width() >= FIELD_FROM;
+        let fit = fit(&parts, bar.width(), field);
+        let mut x = bar.left();
+        let at = Rect::from_center_size(pos2(x + mark / 2.0, bar.center().y), Vec2::splat(mark));
+        let uv = Rect::from_min_max(Pos2::ZERO, pos2(1.0, 1.0));
+        ui.painter().image(logo, at, uv, Color32::WHITE);
+        x += mark;
+        if fit.name {
+            let ink = *ON_SURFACE;
+            let word = ui
+                .painter()
+                .layout_job(egui::text::LayoutJob::single_section(
+                    "Nightjar".to_owned(),
+                    egui::TextFormat {
+                        extra_letter_spacing: -0.3,
+                        ..egui::TextFormat::simple(name_font, ink)
+                    },
+                ));
+            x += name_gap;
+            let y = bar.center().y - word.size().y / 2.0;
+            let width = word.size().x;
+            ui.painter().galley(pos2(x, y), word, ink);
+            x += width;
+        }
+        x += after;
+        let slots: Vec<Rect> = words
+            .iter()
+            .enumerate()
+            .map(|(n, _)| {
+                let width = parts.pads + place_width(&parts, fit, n);
+                let slot = Rect::from_min_size(pos2(x, bar.top()), vec2(width, bar.height()));
+                x += width + DEST_GAP;
+                slot
+            })
+            .collect();
+        if let Some(slot) = current.map(|n| slots[n]) {
+            let key = Id::unique(("bar-mark", fit.words, fit.icons, places.len()));
+            paint_mark(ui, key, slot, self.bar_slid(ui.ctx()), t::RADIUS_CONTROL);
+        }
+        for (n, (place, slot)) in places.iter().zip(&slots).enumerate() {
+            let on = current == Some(n);
+            let worded = fit.words || on;
+            let response = self.destination(ui, *place, *slot, *slot, on, blocked, |ui, feel| {
+                let lit = on || feel.hovered || feel.focused;
+                let ink = if lit {
+                    *ON_SURFACE
+                } else {
+                    *ON_SURFACE_VARIANT
+                };
+                let mut left = slot.left() + pad;
+                if fit.icons {
+                    let icon = Rect::from_min_size(
+                        pos2(left, slot.center().y - DEST_ICON / 2.0),
+                        Vec2::splat(DEST_ICON),
+                    );
+                    icons::paint(ui.painter(), place.icon(), icon, ink);
+                    left = icon.right() + icon_gap;
+                }
+                if worded {
+                    let word = tr(place.name()).to_owned();
+                    let word = ui.painter().layout_no_wrap(word, dest_font(on), ink);
+                    let at = pos2(left, slot.center().y - word.size().y / 2.0);
+                    ui.painter().galley(at, word, ink);
+                }
+            });
+            // They stand closer to each other than a ring around one reaches.
+            if response.has_focus() {
+                focus_ring_inside(ui.painter(), *slot, radius::CONTROL);
+            }
+            let response = if worded {
+                response
+            } else {
+                response.on_hover_text(tr(place.name()))
+            };
+            if response.clicked() {
+                self.go_place(ui, *place, commands);
+            }
+        }
+        self.bar_end_group(ui, bar, view, fit, (pcs, help, quit), commands);
+    }
+
+    /// The bar's end, laid out from its edge back and registered in reading order.
+    #[allow(clippy::too_many_arguments)]
+    fn bar_end_group(
+        &mut self,
+        ui: &mut Ui,
+        bar: Rect,
+        view: &View<'_>,
+        fit: Fit,
+        (pcs, help, quit): (bool, bool, bool),
+        commands: &mut Vec<Command>,
+    ) {
+        let mut end = bar.right();
+        if help || quit {
+            end += ICON_OVERHANG;
+        }
+        let mut tool = |shown: bool| {
+            shown.then(|| {
+                let rect = square(end, bar);
+                end = rect.left();
+                rect
+            })
+        };
+        let quit = tool(quit);
+        let help = tool(help);
+        if quit.is_some() || help.is_some() {
+            end -= GAP / 2.0;
+        }
+        let split = splits_screen(self.tv, view).then(|| {
+            let rect = square(end, bar);
+            end = rect.left() - GAP;
+            rect
+        });
+        if pcs {
+            let picker =
+                Rect::from_min_max(pos2(end - fit.picker, bar.top()), pos2(end, bar.bottom()));
+            end = picker.left() - GAP;
+            let width = if fit.field {
+                tools::FIELD_W
+            } else {
+                bar.height()
+            };
+            let search = Rect::from_min_max(pos2(end - width, bar.top()), pos2(end, bar.bottom()));
+            self.search_in_bar = fit.field;
+            self.search_button(ui, search, fit.field);
+            self.pc_picker(ui, picker, view);
+        }
+        if let Some(rect) = split {
+            self.split_button(ui, rect);
+        }
+        if let Some(rect) = help {
+            let on = self.screen == Screen::Help;
+            if self.help_button(ui, rect, on) && !on {
+                self.go_destination(Screen::Help, commands);
+            }
+        }
+        if let Some(rect) = quit {
+            self.quit_button(ui, rect);
+        }
+    }
+
+    /// One destination's button, wherever its form puts it: `slot` takes the press, `lift` shows the pointer
+    /// over it, `paint` draws the rest.
+    #[allow(clippy::too_many_arguments)]
+    fn destination(
+        &mut self,
+        ui: &mut Ui,
+        place: Place,
+        slot: Rect,
+        lift: Rect,
+        on: bool,
+        blocked: bool,
+        paint: impl FnOnce(&mut Ui, glass::Feel),
+    ) -> Response {
+        let response = ui
+            .interact(slot, place.id(), sense(blocked))
+            .on_hover_cursor(egui::CursorIcon::PointingHand);
+        response.widget_info(|| {
+            egui::WidgetInfo::selected(egui::Role::Button, !blocked, on, tr(place.name()))
+        });
+        self.focus_chrome(&response, &place.focus_key());
+        let feel = glass::feel(ui.ctx(), &response, 1.0, 1.0);
+        if !on {
+            let mut out = Vec::new();
+            paint_lift(&mut out, ui.ctx(), lift, t::RADIUS_CONTROL, feel.lift);
+            ui.painter().extend(out);
+        }
+        paint(ui, feel);
+        response
+    }
+
+    /// Opens a destination as its button does. Games and Work are two sides of one page: which one shows is
+    /// remembered for each PC.
+    pub(super) fn go_place(&mut self, ui: &mut Ui, place: Place, commands: &mut Vec<Command>) {
+        let work = match place {
+            Place::Pcs => return self.go_destination(Screen::Hosts, commands),
+            Place::Settings => return self.go_destination(Screen::Settings, commands),
+            Place::Games => false,
+            Place::Work => true,
+        };
+        let here = matches!(self.screen, Screen::Home | Screen::Apps(_));
+        if here && work == self.work_host.is_some() {
+            // Games on a PC's own library leads to all of them; elsewhere the page goes to its top.
+            if !work && self.screen != Screen::Home {
+                self.go_destination(Screen::Home, commands);
+            } else {
+                self.page_to_top = ToTop::Glide;
+            }
+        } else if here && let Some(host) = self.work_offer {
+            self.select_side(ui, host, work, commands);
+        } else {
+            self.ask_side(work);
+            self.go_destination(Screen::Home, commands);
+        }
+    }
+
+    /// The bar's own [`Self::focus_item`]: remembered and restored like any item, but it floats, so
+    /// nothing scrolls to it.
+    pub(super) fn focus_chrome(&mut self, response: &Response, key: &str) {
+        // Focus moved by the arrow keys never reads as gained: a new key is what tells.
+        if response.has_focus() && self.focused_key.as_deref() != Some(key) {
+            self.focused_key = Some(key.to_owned());
+            self.page_to_top = ToTop::Glide;
+        }
+        if self.restore_key.as_deref() == Some(key) {
+            self.restore_key = None;
+            self.focus_screen = false;
+            response.request_focus();
+        }
+    }
+
+    /// Opens the search: All games is where it looks, so that page opens with the field focused.
+    pub(super) fn open_search(&mut self) {
+        self.search_open = true;
+        self.search_focus = true;
+        if self.screen != Screen::AllGames {
+            self.library_filter = console::LibraryFilter::All;
+            self.search_pushed = true;
+            self.open(Screen::AllGames);
+        }
+        self.focus_screen = false;
+    }
+
+    /// Escape in the search: the words go, and a page opened for the search goes with them, the focus
+    /// back where it was. True when it took the key.
+    pub(super) fn escape_library_search(&mut self) -> bool {
+        if self.screen != Screen::AllGames || !self.search_open {
+            return false;
+        }
+        let pushed = std::mem::take(&mut self.search_pushed);
+        self.search_open = false;
+        self.library_query.clear();
+        if pushed {
+            self.leave();
+        } else {
+            self.focus_screen = true;
+        }
+        true
+    }
+
+    /// Enter on an empty field: as Escape, without leaving the page's filter or focus behind.
+    pub(super) fn close_search(&mut self) {
+        // The page stays, so it is no longer one a later Escape leaves.
+        self.search_pushed = false;
+        self.search_open = false;
+        self.library_query.clear();
+        self.focus_screen = true;
+    }
+}
+
+/// A square button of the bar ending at `end`.
+fn square(end: f32, bar: Rect) -> Rect {
+    Rect::from_min_max(pos2(end - bar.height(), bar.top()), pos2(end, bar.bottom()))
+}

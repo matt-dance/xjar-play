@@ -1,0 +1,26 @@
+[package]
+name = "xjar-core"
+description = "XJAR Play Rust engine and egui TV UI staticlib for Xbox Series X|S (UWP)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+publish = false
+
+[lib]
+name = "xjar_core"
+crate-type = ["staticlib", "rlib"]
+
+[dependencies]
+nightjar-core = { path = "../../nightjar/client" }
+nightjar-policy = { path = "../../nightjar/policy" }
+nightjar-desktop-config = { path = "../../nightjar/desktop-config" }
+nightjar-desktop-ui = { path = "../../nightjar/desktop-ui", features = ["xbox-tv"] }
+rubylight-protocol = { path = "../../nightjar/core" }
+rubylight-native-api = { path = "../../nightjar/native-api" }
+egui = { version = "0.37", default-features = false, features = ["default_fonts"] }
+image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
+serde_json = "1"
+
+[lints]
+workspace = true
