@@ -422,19 +422,19 @@ pub fn pick_audio_config(audio: AudioChannels) -> AudioConfiguration {
     }
 }
 
-/// Home-LAN auto bitrate table tuned for crisp low-latency hardware encode/decode.
+/// Wi-Fi-friendly auto bitrate table tuned for crisp low-latency hardware encode/decode.
 pub fn lan_auto_bitrate_kbps(_width: u32, height: u32, fps: u32) -> u32 {
     let high_fps = fps > 60;
     if height >= 2160 {
-        if high_fps { 120_000 } else { 80_000 }
+        if high_fps { 70_000 } else { 45_000 }
     } else if height >= 1440 {
-        if high_fps { 80_000 } else { 50_000 }
+        if high_fps { 45_000 } else { 30_000 }
     } else if height >= 1080 {
-        if high_fps { 50_000 } else { 30_000 }
+        if high_fps { 30_000 } else { 20_000 }
     } else if high_fps {
-        25_000
+        18_000
     } else {
-        15_000
+        12_000
     }
 }
 
@@ -650,7 +650,10 @@ pub fn spawn_launch(
                 network_priority: true,
                 receive_decode_priority: true,
                 receive_coalescing: true,
-                decode_queue_bound: 1,
+                // Keep nightjar-core's default bound (15). Bound=1 overflows on normal Wi-Fi 2-frame
+                // bursts and triggers IDR storms; VideoDecoder::publish() already drops superseded
+                // decoded frames after decode so display latency stays at 0-1 frame.
+                decode_queue_bound: 0,
                 ..SessionConfig::default()
             };
 
@@ -735,7 +738,7 @@ mod tests {
         };
         assert_eq!(
             resolve_stream_params(&settings, &fhd60),
-            (1920, 1080, 60, 30_000)
+            (1920, 1080, 60, 20_000)
         );
 
         let uhd60 = XjarDisplayInfo {
@@ -746,7 +749,7 @@ mod tests {
         };
         assert_eq!(
             resolve_stream_params(&settings, &uhd60),
-            (3840, 2160, 60, 80_000)
+            (3840, 2160, 60, 45_000)
         );
 
         let mut custom = Settings::default();
@@ -756,12 +759,12 @@ mod tests {
             (1920, 1080, 60, 60_000)
         );
 
-        assert_eq!(lan_auto_bitrate_kbps(1280, 720, 60), 15_000);
-        assert_eq!(lan_auto_bitrate_kbps(1280, 720, 120), 25_000);
-        assert_eq!(lan_auto_bitrate_kbps(1920, 1080, 120), 50_000);
-        assert_eq!(lan_auto_bitrate_kbps(2560, 1440, 60), 50_000);
-        assert_eq!(lan_auto_bitrate_kbps(2560, 1440, 120), 80_000);
-        assert_eq!(lan_auto_bitrate_kbps(3840, 2160, 120), 120_000);
+        assert_eq!(lan_auto_bitrate_kbps(1280, 720, 60), 12_000);
+        assert_eq!(lan_auto_bitrate_kbps(1280, 720, 120), 18_000);
+        assert_eq!(lan_auto_bitrate_kbps(1920, 1080, 120), 30_000);
+        assert_eq!(lan_auto_bitrate_kbps(2560, 1440, 60), 30_000);
+        assert_eq!(lan_auto_bitrate_kbps(2560, 1440, 120), 45_000);
+        assert_eq!(lan_auto_bitrate_kbps(3840, 2160, 120), 70_000);
     }
 
     #[test]
@@ -779,7 +782,7 @@ mod tests {
         };
         assert_eq!(
             resolve_stream_params(&settings, &uhd120),
-            (3840, 2160, 120, 120_000)
+            (3840, 2160, 120, 70_000)
         );
         // When default vrr=true and TV supports 120 Hz without VRR, automatically select Vsync120.
         assert_eq!(DisplaySync::from_settings(&settings, &uhd120), DisplaySync::Vsync120);

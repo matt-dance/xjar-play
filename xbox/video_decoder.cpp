@@ -139,7 +139,6 @@ bool VideoDecoder::open(std::uint32_t codec, std::uint32_t width, std::uint32_t 
     codec_->width = static_cast<int>(width);
     codec_->height = static_cast<int>(height);
     codec_->flags |= AV_CODEC_FLAG_LOW_DELAY;
-    codec_->flags2 |= AV_CODEC_FLAG2_FAST;
     codec_->thread_count = 1;
 
     error = avcodec_open2(codec_, decoder, nullptr);
@@ -156,21 +155,45 @@ bool VideoDecoder::open(std::uint32_t codec, std::uint32_t width, std::uint32_t 
     return true;
 }
 
-bool VideoDecoder::submit(const std::uint8_t* data, std::size_t size, bool /*isIdr*/, std::uint64_t ptsUs) {
+bool VideoDecoder::submit(const std::uint8_t* data, std::size_t size, bool isIdr, std::uint64_t ptsUs) {
     if (!codec_ || !packet_ || !scratch_ || !data || !size) return false;
+    if (needFlush_ && isIdr) {
+        avcodec_flush_buffers(codec_);
+        needFlush_ = false;
+    }
     packet_->data = const_cast<std::uint8_t*>(data);
     packet_->size = static_cast<int>(size);
     packet_->pts = static_cast<std::int64_t>(ptsUs);
     int error = avcodec_send_packet(codec_, packet_);
     packet_->data = nullptr;
     packet_->size = 0;
-    if (error < 0) return false;
+    if (error < 0) {
+        needFlush_ = true;
+        const unsigned count = decodeErrors_.fetch_add(1, std::memory_order_relaxed) + 1;
+        if (count <= 5 || count % 200 == 0) {
+            char note[128];
+            std::snprintf(note, sizeof(note), "DECODER send_packet error=%d idr=%d size=%zu count=%u",
+                error, isIdr ? 1 : 0, size, count);
+            xjar::logNote(note);
+        }
+        return false;
+    }
 
     for (;;) {
         error = avcodec_receive_frame(codec_, scratch_);
         if (error == AVERROR(EAGAIN) || error == AVERROR_EOF) return true;
         if (error < 0 || scratch_->format != AV_PIX_FMT_D3D11 ||
             scratch_->decode_error_flags || (scratch_->flags & AV_FRAME_FLAG_CORRUPT)) {
+            needFlush_ = true;
+            const unsigned count = decodeErrors_.fetch_add(1, std::memory_order_relaxed) + 1;
+            if (count <= 5 || count % 200 == 0) {
+                char note[160];
+                std::snprintf(note, sizeof(note),
+                    "DECODER receive_frame error=%d fmt=%d errflags=%d flags=%d count=%u",
+                    error, static_cast<int>(scratch_->format),
+                    scratch_->decode_error_flags, scratch_->flags, count);
+                xjar::logNote(note);
+            }
             av_frame_unref(scratch_);
             return false;
         }
@@ -186,6 +209,7 @@ bool VideoDecoder::submit(const std::uint8_t* data, std::size_t size, bool /*isI
 
 void VideoDecoder::flush() {
     if (codec_) avcodec_flush_buffers(codec_);
+    needFlush_ = false;
 }
 
 void VideoDecoder::publish(AVFrame* frame) noexcept {
@@ -217,4 +241,6 @@ void VideoDecoder::close() {
     av_frame_free(&scratch_);
     avcodec_free_context(&codec_);
     av_packet_free(&packet_);
+    needFlush_ = false;
+    decodeErrors_.store(0, std::memory_order_relaxed);
 }

@@ -442,8 +442,7 @@ struct View : implements<View, IFrameworkViewSource, IFrameworkView> {
         const auto dispatcher = CoreWindow::GetForCurrentThread().Dispatcher();
         while (!closed_) {
             if (streaming_ && !inBackground_.load(std::memory_order_acquire) && !appSuspended_ && decoder_) {
-                const unsigned waitMs = (prevWantGame_ && !chordWasDown_) ? 16u : 8u;
-                decoder_->waitForFrame(waitMs);
+                decoder_->waitForFrame(4u);
             }
             xjar::phase = "events";
             dispatcher.ProcessEvents(CoreProcessEventsOption::ProcessAllIfPresent);

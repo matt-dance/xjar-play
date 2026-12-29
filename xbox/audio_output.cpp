@@ -57,16 +57,19 @@ void writeOutputFrame(const std::int16_t* in, std::uint32_t inCh,
     const std::uint32_t copy = std::min(inCh, outCh);
     std::copy_n(in, copy, out);
 }
-} // namespace
-
-void AudioOutput::ensureEngineLocked() noexcept {
-    if (engine_) return;
-    // If init() is invoked from a Rust worker thread where WinRT/COM was not initialized, initialize MTA first.
+void ensureComInitialized() noexcept {
+    // Initialize MTA on Rust worker threads where WinRT/COM was not yet initialized.
     try {
         winrt::init_apartment(winrt::apartment_type::multi_threaded);
     } catch (const winrt::hresult_error&) {
         // Already initialized on this thread (e.g. CoreWindow UI thread STA).
     }
+}
+} // namespace
+
+void AudioOutput::ensureEngineLocked() noexcept {
+    if (engine_) return;
+    ensureComInitialized();
     HRESULT hr = XAudio2Create(engine_.put(), 0, XAUDIO2_DEFAULT_PROCESSOR);
     if (FAILED(hr)) {
         char note[96];
@@ -78,6 +81,7 @@ void AudioOutput::ensureEngineLocked() noexcept {
     }
     hr = engine_->CreateMasteringVoice(&master_, 2, 48000);
     if (SUCCEEDED(hr)) {
+        (void)master_->SetVolume(1.0f);
         masterChannels_ = 2;
         masterSampleRate_ = 48000;
         xjar::logNote("AUDIO XAudio2 engine ready (48000 Hz, 2 ch master)");
@@ -97,11 +101,13 @@ bool AudioOutput::ensureMasteringVoiceLocked(std::uint32_t sampleRate, std::uint
     if (!engine_) return false;
     const std::uint32_t wantCh = (desiredCh > 2) ? desiredCh : 2u;
     if (master_ && masterChannels_ == wantCh && masterSampleRate_ == sampleRate) {
+        (void)master_->SetVolume(1.0f);
         outCh = wantCh;
         return true;
     }
     // Keep existing UI-thread 48 kHz stereo mastering voice intact for stereo/mono streams.
     if (wantCh == 2 && master_ && masterChannels_ == 2 && masterSampleRate_ == 48000 && sampleRate == 48000) {
+        (void)master_->SetVolume(1.0f);
         outCh = 2;
         return true;
     }
@@ -115,6 +121,7 @@ bool AudioOutput::ensureMasteringVoiceLocked(std::uint32_t sampleRate, std::uint
     }
     HRESULT hr = engine_->CreateMasteringVoice(&master_, wantCh, sampleRate);
     if (SUCCEEDED(hr)) {
+        (void)master_->SetVolume(1.0f);
         masterChannels_ = wantCh;
         masterSampleRate_ = sampleRate;
         outCh = wantCh;
@@ -128,6 +135,7 @@ bool AudioOutput::ensureMasteringVoiceLocked(std::uint32_t sampleRate, std::uint
 
     hr = engine_->CreateMasteringVoice(&master_, 2, 48000);
     if (SUCCEEDED(hr)) {
+        (void)master_->SetVolume(1.0f);
         masterChannels_ = 2;
         masterSampleRate_ = 48000;
         outCh = 2;
@@ -170,6 +178,7 @@ void AudioOutput::shutdown() noexcept {
 bool AudioOutput::init(const XjarAudioConfig& config) {
     stop();
     std::lock_guard guard(decodeLock_);
+    ensureComInitialized();
 
     sampleRate_ = config.sample_rate ? config.sample_rate : 48000u;
     inputChannels_ = std::clamp(config.channels, 1u, kMaxChannels);
@@ -238,6 +247,7 @@ bool AudioOutput::init(const XjarAudioConfig& config) {
         opus_ = nullptr;
         return false;
     }
+    (void)voice_->SetVolume(1.0f);
 
     {
         std::lock_guard qg(queueLock_);
@@ -248,8 +258,14 @@ bool AudioOutput::init(const XjarAudioConfig& config) {
     }
 
     firstPacketLogged_.store(false, std::memory_order_relaxed);
+    firstAudibleLogged_.store(false, std::memory_order_relaxed);
+    packetsDecoded_.store(0, std::memory_order_relaxed);
+    audiblePackets_.store(0, std::memory_order_relaxed);
+    callbacksEnded_.store(0, std::memory_order_relaxed);
+    maxPeakAbs_.store(0, std::memory_order_relaxed);
     decodeErrors_.store(0, std::memory_order_relaxed);
     voiceErrors_.store(0, std::memory_order_relaxed);
+    lastHealthLogUs_ = xjar::clockUs();
     running_.store(true, std::memory_order_release);
 
     // Pre-submit all pull-model silence blocks before Start() so XAudio2 drives a seamless callback pump.
@@ -289,6 +305,7 @@ void AudioOutput::resetQueueLocked() noexcept {
     cleanFrames_ = 0;
     droppedFrames_ = 0;
     underruns_ = 0;
+    primedCount_ = 0;
     primed_ = false;
 }
 
@@ -319,6 +336,7 @@ void AudioOutput::popBlockLocked(std::int16_t* out) noexcept {
             targetFrames_ + packetFrames_);
         if (used_ >= primeAt) {
             primed_ = true;
+            ++primedCount_;
         }
     }
     if (!primed_) return;
@@ -393,18 +411,81 @@ void AudioOutput::playPacket(const std::uint8_t* opusData, std::size_t len) {
         return;
     }
 
+    const std::size_t sampleCount = static_cast<std::size_t>(decoded) * inputChannels_;
+    unsigned peak = 0;
+    for (std::size_t i = 0; i < sampleCount; ++i) {
+        const int v = decodeBuf_[i];
+        const unsigned mag = static_cast<unsigned>(v < 0 ? -v : v);
+        if (mag > peak) peak = mag;
+    }
+
+    const std::uint64_t totalPkts = packetsDecoded_.fetch_add(1, std::memory_order_relaxed) + 1;
+    unsigned prevPeak = maxPeakAbs_.load(std::memory_order_relaxed);
+    while (peak > prevPeak &&
+           !maxPeakAbs_.compare_exchange_weak(prevPeak, peak, std::memory_order_relaxed)) {
+    }
+
     if (!firstPacketLogged_.exchange(true, std::memory_order_relaxed)) {
-        char note[96];
-        std::snprintf(note, sizeof(note), "AUDIO first packet decoded=%d frames bytes=%zu",
-            decoded, len);
+        char note[128];
+        std::snprintf(note, sizeof(note), "AUDIO first packet decoded=%d frames bytes=%zu peak=%u",
+            decoded, len, peak);
         xjar::logNote(note);
     }
 
-    std::lock_guard qg(queueLock_);
-    pushPcmLocked(decodeBuf_.data(), static_cast<unsigned>(decoded));
+    if (peak > 0) {
+        audiblePackets_.fetch_add(1, std::memory_order_relaxed);
+        if (!firstAudibleLogged_.exchange(true, std::memory_order_relaxed)) {
+            char note[128];
+            std::snprintf(note, sizeof(note), "AUDIO first audible packet peak=%u after=%llu total",
+                peak, static_cast<unsigned long long>(totalPkts));
+            xjar::logNote(note);
+        }
+    }
+
+    bool logHealth = false;
+    unsigned used = 0;
+    bool primed = false;
+    unsigned primedCount = 0;
+    unsigned underruns = 0;
+    unsigned dropped = 0;
+    unsigned target = 0;
+    {
+        std::lock_guard qg(queueLock_);
+        pushPcmLocked(decodeBuf_.data(), static_cast<unsigned>(decoded));
+        const std::uint64_t nowUs = xjar::clockUs();
+        if (nowUs - lastHealthLogUs_ >= 10'000'000ULL) {
+            lastHealthLogUs_ = nowUs;
+            logHealth = true;
+            used = used_;
+            primed = primed_;
+            primedCount = primedCount_;
+            underruns = underruns_;
+            dropped = droppedFrames_;
+            target = targetFrames_;
+        }
+    }
+    if (logHealth) {
+        char note[224];
+        std::snprintf(note, sizeof(note),
+            "AUDIO health decoded=%llu audible=%llu peak=%u cb_end=%llu primed=%d(%u) used=%u underruns=%u drops=%u target=%u dec_err=%u voice_err=%u",
+            static_cast<unsigned long long>(totalPkts),
+            static_cast<unsigned long long>(audiblePackets_.load(std::memory_order_relaxed)),
+            maxPeakAbs_.load(std::memory_order_relaxed),
+            static_cast<unsigned long long>(callbacksEnded_.load(std::memory_order_relaxed)),
+            primed ? 1 : 0,
+            primedCount,
+            used,
+            underruns,
+            dropped,
+            target,
+            decodeErrors_.load(std::memory_order_relaxed),
+            voiceErrors_.load(std::memory_order_relaxed));
+        xjar::logNote(note);
+    }
 }
 
 void AudioOutput::OnBufferEnd(void* context) noexcept {
+    callbacksEnded_.fetch_add(1, std::memory_order_relaxed);
     if (running_.load(std::memory_order_acquire)) {
         submitBlock(static_cast<unsigned>(reinterpret_cast<std::uintptr_t>(context)));
     }
@@ -423,6 +504,7 @@ void AudioOutput::OnVoiceError(void*, HRESULT hr) noexcept {
 void AudioOutput::stop() {
     running_.store(false, std::memory_order_release);
     std::lock_guard guard(decodeLock_);
+    const bool hadSession = (voice_ != nullptr || opus_ != nullptr);
     if (voice_) {
         voice_->Stop(0);
         voice_->FlushSourceBuffers();
@@ -433,14 +515,32 @@ void AudioOutput::stop() {
         opus_multistream_decoder_destroy(opus_);
         opus_ = nullptr;
     }
+    unsigned primedCount = 0;
+    unsigned underruns = 0;
+    unsigned dropped = 0;
+    unsigned target = 0;
     {
         std::lock_guard qg(queueLock_);
-        if (underruns_ || droppedFrames_) {
-            char note[112];
-            std::snprintf(note, sizeof(note), "AUDIO stopped underruns=%u dropped_frames=%u target_frames=%u",
-                underruns_, droppedFrames_, targetFrames_);
-            xjar::logNote(note);
-        }
+        primedCount = primedCount_;
+        underruns = underruns_;
+        dropped = droppedFrames_;
+        target = targetFrames_;
         resetQueueLocked();
+    }
+    if (hadSession) {
+        char note[224];
+        std::snprintf(note, sizeof(note),
+            "AUDIO stopped decoded=%llu audible=%llu peak=%u cb_end=%llu primed=%u underruns=%u drops=%u target=%u dec_err=%u voice_err=%u",
+            static_cast<unsigned long long>(packetsDecoded_.load(std::memory_order_relaxed)),
+            static_cast<unsigned long long>(audiblePackets_.load(std::memory_order_relaxed)),
+            maxPeakAbs_.load(std::memory_order_relaxed),
+            static_cast<unsigned long long>(callbacksEnded_.load(std::memory_order_relaxed)),
+            primedCount,
+            underruns,
+            dropped,
+            target,
+            decodeErrors_.load(std::memory_order_relaxed),
+            voiceErrors_.load(std::memory_order_relaxed));
+        xjar::logNote(note);
     }
 }

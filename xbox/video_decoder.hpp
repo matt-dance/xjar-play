@@ -48,4 +48,6 @@ private:
     AVFrame* latest_ = nullptr;
     std::uint64_t latestAtUs_ = 0;
     std::atomic_bool hasFrame_{false};
+    bool needFlush_ = false;
+    std::atomic_uint decodeErrors_{0};
 };

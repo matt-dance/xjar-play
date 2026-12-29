@@ -94,7 +94,7 @@ std::uint64_t clockUs() noexcept {
 void raiseThreadPriority(int level) noexcept {
     const int prio = level >= 2 ? THREAD_PRIORITY_TIME_CRITICAL
                    : level == 1 ? THREAD_PRIORITY_HIGHEST
-                                : THREAD_PRIORITY_ABOVE_NORMAL;
+                                : THREAD_PRIORITY_NORMAL;
     (void)SetThreadPriority(GetCurrentThread(), prio);
 }
 } // namespace xjar

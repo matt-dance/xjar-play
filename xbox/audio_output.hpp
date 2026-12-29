@@ -73,8 +73,14 @@ private:
 
     std::atomic_bool running_{false};
     std::atomic_bool firstPacketLogged_{false};
+    std::atomic_bool firstAudibleLogged_{false};
+    std::atomic<std::uint64_t> packetsDecoded_{0};
+    std::atomic<std::uint64_t> audiblePackets_{0};
+    std::atomic<std::uint64_t> callbacksEnded_{0};
+    std::atomic_uint maxPeakAbs_{0};
     std::atomic_uint decodeErrors_{0};
     std::atomic_uint voiceErrors_{0};
+    std::uint64_t lastHealthLogUs_ = 0; // guarded by decodeLock_
 
     // Circular PCM ring buffer protected by queueLock_.
     std::vector<std::int16_t> ring_;
@@ -86,6 +92,7 @@ private:
     unsigned cleanFrames_ = 0;
     unsigned droppedFrames_ = 0;
     unsigned underruns_ = 0;
+    unsigned primedCount_ = 0;
     bool primed_ = false;
 
     std::array<std::array<std::int16_t, kBlockFrames * kMaxChannels>, kBlocks> blocks_{};
