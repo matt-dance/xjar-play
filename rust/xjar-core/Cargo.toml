@@ -15,7 +15,6 @@ crate-type = ["staticlib", "rlib"]
 nightjar-core = { path = "../../nightjar/client" }
 nightjar-policy = { path = "../../nightjar/policy" }
 nightjar-desktop-config = { path = "../../nightjar/desktop-config" }
-nightjar-desktop-ui = { path = "../../nightjar/desktop-ui", features = ["xbox-tv"] }
 rubylight-protocol = { path = "../../nightjar/core" }
 rubylight-native-api = { path = "../../nightjar/native-api" }
 egui = { version = "0.37", default-features = false, features = ["default_fonts"] }

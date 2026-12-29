@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-only
 //! Bridges `nightjar_core::session::Session` to the Xbox C++/WinRT shell callbacks.
 
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::mpsc::Sender;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -29,6 +29,82 @@ use ring::rand::{SecureRandom, SystemRandom};
 use crate::ffi_types::{
     Platform, XJAR_CODEC_AV1, XJAR_CODEC_H264, XJAR_CODEC_HEVC, XjarAudioConfig, XjarDisplayInfo,
 };
+
+/// 3-state display sync mode matching XNOW Play (`VSync`, `VSync at 120 Hz`, `VRR (fastest)`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum DisplaySync {
+    Vsync,
+    Vsync120,
+    Vrr,
+}
+
+impl DisplaySync {
+    pub fn from_settings(settings: &Settings, display: &XjarDisplayInfo) -> Self {
+        if settings.vrr && display.supports_vrr {
+            Self::Vrr
+        } else if !settings.vrr && !settings.vsync && display.supports_120hz {
+            Self::Vsync120
+        } else {
+            Self::Vsync
+        }
+    }
+
+    pub fn apply_to(self, settings: &mut Settings) {
+        match self {
+            Self::Vsync => {
+                settings.vrr = false;
+                settings.vsync = true;
+            }
+            Self::Vsync120 => {
+                settings.vrr = false;
+                settings.vsync = false;
+            }
+            Self::Vrr => {
+                settings.vrr = true;
+                settings.vsync = false;
+            }
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Vsync => "VSync",
+            Self::Vsync120 => "VSync at 120 Hz",
+            Self::Vrr => "VRR (fastest)",
+        }
+    }
+
+    pub fn cycle(self, dir: i32, display: &XjarDisplayInfo) -> Self {
+        let all = [Self::Vsync, Self::Vsync120, Self::Vrr];
+        let mut idx = match self {
+            Self::Vsync => 0isize,
+            Self::Vsync120 => 1,
+            Self::Vrr => 2,
+        };
+        let step = if dir < 0 { -1isize } else { 1 };
+        for _ in 0..3 {
+            idx = (idx + step).rem_euclid(3);
+            let candidate = all[idx as usize];
+            let offered = match candidate {
+                Self::Vsync => true,
+                Self::Vsync120 => display.supports_120hz,
+                Self::Vrr => display.supports_vrr,
+            };
+            if offered {
+                return candidate;
+            }
+        }
+        Self::Vsync
+    }
+
+    pub fn tearing_requested(self, display: &XjarDisplayInfo) -> bool {
+        self == Self::Vrr && display.supports_vrr
+    }
+
+    pub fn fast_refresh_requested(self, display: &XjarDisplayInfo) -> bool {
+        display.supports_120hz && self != Self::Vsync
+    }
+}
 
 pub enum StreamEvent {
     Stage(String),
@@ -59,12 +135,12 @@ pub struct RunningStream {
     pub host_uuid: String,
     #[allow(dead_code)]
     pub app_id: i32,
-    #[allow(dead_code)]
     pub app_name: String,
     pub width: u32,
     pub height: u32,
     pub fps: u32,
     pub bitrate_kbps: u32,
+    #[allow(dead_code)]
     pub hdr: bool,
     #[allow(dead_code)]
     pub vrr: bool,
@@ -73,6 +149,10 @@ pub struct RunningStream {
     pub input: InputHandle,
     pub render_us: Arc<AtomicU32>,
     pub hdr_active: Arc<AtomicBool>,
+    pub tearing_active: Arc<AtomicBool>,
+    pub video_bytes_rx: Arc<AtomicU64>,
+    pub presented_frames: Arc<AtomicU64>,
+    pub audio_packets_decoded: Arc<AtomicU64>,
     pub arrived_pads: Mutex<u16>,
 }
 
@@ -86,6 +166,7 @@ pub fn codec_name(codec: u32) -> &'static str {
 }
 
 impl RunningStream {
+    #[allow(clippy::too_many_arguments)]
     pub fn push_gamepad(
         &self,
         slot: u8,
@@ -126,9 +207,11 @@ impl RunningStream {
     }
 
     pub fn push_key(&self, vk: u16, pressed: bool, modifiers: u8) {
+        // Moonlight / Sunshine / Rubylight require the 0x8000 VK prefix on keyboard events.
+        let wire_vk = if vk < 0x8000 { 0x8000 | (vk & 0x7FFF) } else { vk };
         let _ = self
             .input
-            .input(|q| q.send_keyboard(vk, pressed, modifiers, 0));
+            .input(|q| q.send_keyboard(wire_vk, pressed, modifiers, 0));
     }
 
     pub fn push_text(&self, text: &str) {
@@ -155,6 +238,7 @@ impl RunningStream {
 struct XboxVideoDecoder {
     platform: Platform,
     codec: Arc<AtomicU32>,
+    bytes_rx: Arc<AtomicU64>,
 }
 
 impl VideoDecoder for XboxVideoDecoder {
@@ -194,10 +278,12 @@ impl VideoDecoder for XboxVideoDecoder {
     }
 
     fn submit(&mut self, frame: &Frame) -> DecodeStatus {
+        let data = frame.data();
+        self.bytes_rx.fetch_add(data.len() as u64, Ordering::Relaxed);
         let is_idr = frame.frame_type == FrameType::Idr;
         if self
             .platform
-            .video_submit(frame.data(), is_idr, frame.presentation_time_us)
+            .video_submit(data, is_idr, frame.presentation_time_us)
         {
             DecodeStatus::Ok
         } else {
@@ -212,6 +298,7 @@ impl VideoDecoder for XboxVideoDecoder {
 
 struct XboxAudioRenderer {
     platform: Platform,
+    packets: Arc<AtomicU64>,
 }
 
 impl AudioRenderer for XboxAudioRenderer {
@@ -227,6 +314,20 @@ impl AudioRenderer for XboxAudioRenderer {
             samples_per_frame: setup.samples_per_frame.max(240),
             channel_mapping: mapping,
         };
+        self.platform.log(
+            0,
+            &format!(
+                "STREAM audio_init codec={} rate={} ch={} streams={}/{} spf={} dur_ms={} map={:?}",
+                setup.codec,
+                cfg.sample_rate,
+                cfg.channels,
+                cfg.streams,
+                cfg.coupled_streams,
+                cfg.samples_per_frame,
+                setup.packet_duration_ms,
+                &cfg.channel_mapping[..cfg.channels as usize]
+            ),
+        );
         if self.platform.audio_init(&cfg) {
             Ok(())
         } else {
@@ -235,6 +336,9 @@ impl AudioRenderer for XboxAudioRenderer {
     }
 
     fn play(&mut self, packet: Option<&[u8]>) {
+        if packet.is_some() {
+            self.packets.fetch_add(1, Ordering::Relaxed);
+        }
         self.platform.audio_play(packet);
     }
 
@@ -381,16 +485,12 @@ pub fn spawn_launch(
     let _ = std::thread::Builder::new()
         .name("xjar-launch".into())
         .spawn(move || {
-            let ui_display = Display {
-                width: args.display.width.max(1280),
-                height: args.display.height.max(720),
-                refresh_hz: args.display.refresh_hz.max(60) as f32,
-                refresh_reported: args.display.refresh_hz > 0,
-            };
             let (width, height, fps, bitrate_kbps) =
                 resolve_stream_params(&args.settings, &args.display);
             let hdr = args.settings.hdr && args.display.supports_hdr;
-            let vrr = args.settings.vrr && args.display.supports_vrr;
+            let sync = DisplaySync::from_settings(&args.settings, &args.display);
+            let vrr = sync.tearing_requested(&args.display);
+            let fast_refresh = sync.fast_refresh_requested(&args.display);
             let audio_cfg = pick_audio_config(args.settings.audio);
 
             let _ = tx.send(StreamEvent::Stage(format!(
@@ -438,8 +538,8 @@ pub fn spawn_launch(
             platform.log(
                 0,
                 &format!(
-                    "STREAM http {verb} host={} ({}) app={} ({}) {width}x{height}@{fps} bitrate={bitrate_kbps}kbps confirm_replace={}",
-                    args.host_name, args.address, args.app_name, args.app_id, args.confirm_replace
+                    "STREAM http {verb} host={} ({}) app={} ({}) {width}x{height}@{fps} bitrate={bitrate_kbps}kbps sync={} confirm_replace={}",
+                    args.host_name, args.address, args.app_name, args.app_id, sync.label(), args.confirm_replace
                 ),
             );
 
@@ -505,7 +605,11 @@ pub fn spawn_launch(
             stream_cfg.remote_input_aes_iv = ri_iv;
             stream_cfg.supported_video_formats = supported_formats;
             stream_cfg.client_refresh_rate_x100 = (fps * 100) as i32;
-            stream_cfg.screen_rate_x100 = ui_display.told_refresh_x100();
+            stream_cfg.screen_rate_x100 = if fast_refresh {
+                12_000
+            } else {
+                args.display.refresh_hz.max(60) * 100
+            };
             stream_cfg.color_space = if hdr {
                 COLORSPACE_REC_2020
             } else {
@@ -527,8 +631,7 @@ pub fn spawn_launch(
             platform.log(
                 0,
                 &format!(
-                    "STREAM launch {width}x{height}@{fps} bitrate={bitrate_kbps}kbps formats=0x{supported_formats:x} scm=0x{scm:x} hdr={hdr} vrr={vrr} vsync={} enc=0x{encryption_flags:x}",
-                    args.settings.vsync
+                    "STREAM launch {width}x{height}@{fps} bitrate={bitrate_kbps}kbps formats=0x{supported_formats:x} scm=0x{scm:x} hdr={hdr} vrr={vrr} fast={fast_refresh} enc=0x{encryption_flags:x}"
                 ),
             );
 
@@ -556,12 +659,16 @@ pub fn spawn_launch(
             };
 
             let codec = Arc::new(AtomicU32::new(0));
+            let video_bytes_rx = Arc::new(AtomicU64::new(0));
+            let audio_packets_decoded = Arc::new(AtomicU64::new(0));
             let decoder = Box::new(XboxVideoDecoder {
                 platform: platform.clone(),
                 codec: Arc::clone(&codec),
+                bytes_rx: Arc::clone(&video_bytes_rx),
             });
             let audio = Box::new(XboxAudioRenderer {
                 platform: platform.clone(),
+                packets: Arc::clone(&audio_packets_decoded),
             });
             let listener = Arc::new(XboxListener {
                 platform: platform.clone(),
@@ -586,7 +693,11 @@ pub fn spawn_launch(
                         session,
                         input,
                         render_us: Arc::new(AtomicU32::new(0)),
-                        hdr_active: Arc::new(AtomicBool::new(hdr)),
+                        hdr_active: Arc::new(AtomicBool::new(false)),
+                        tearing_active: Arc::new(AtomicBool::new(false)),
+                        video_bytes_rx,
+                        presented_frames: Arc::new(AtomicU64::new(0)),
+                        audio_packets_decoded,
                         arrived_pads: Mutex::new(0),
                     })));
                 }

@@ -419,6 +419,8 @@ Renderer::DrawResult Renderer::draw(const XjarFrame& frame, VideoDecoder& decode
         }
     } else {
         wasStreaming_ = false;
+        tearingLogged_ = false;
+        tearingFailedLogged_ = false;
         if (hdrOutput_) setHdrOutput(false);
         releaseUpscaleTargets();
     }
@@ -450,7 +452,7 @@ Renderer::DrawResult Renderer::draw(const XjarFrame& frame, VideoDecoder& decode
         context_->OMSetRenderTargets(0, nullptr, nullptr);
     }
 
-    // Draw egui launcher or in-stream HUD / Control Center directly into SDR or HDR10 PQ swapchain.
+    // Draw egui launcher or in-stream HUD / Quick Menu directly into SDR or HDR10 PQ swapchain.
     if (frame.mesh_count > 0) {
         xjar::phase = "draw UI";
         egui_->draw(frame, target_.get(), width_, height_, hdrOutput_);
@@ -461,7 +463,23 @@ Renderer::DrawResult Renderer::draw(const XjarFrame& frame, VideoDecoder& decode
     HRESULT presented = useTearing
         ? swapChain_->Present(0, DXGI_PRESENT_ALLOW_TEARING)
         : swapChain_->Present(1, 0);
-    if (FAILED(presented) && useTearing) presented = swapChain_->Present(1, 0);
+    if (useTearing && SUCCEEDED(presented)) {
+        result.tearingActive = true;
+        if (!tearingLogged_) {
+            tearingLogged_ = true;
+            xjar::logNote("RENDER VRR tearing present active");
+        }
+    } else if (FAILED(presented) && useTearing) {
+        if (!tearingFailedLogged_) {
+            tearingFailedLogged_ = true;
+            char note[112];
+            std::snprintf(note, sizeof(note),
+                "RENDER VRR tearing present failed hr=0x%08lx; falling back to VSync",
+                static_cast<unsigned long>(presented));
+            xjar::logNote(note);
+        }
+        presented = swapChain_->Present(1, 0);
+    }
     check_hresult(presented);
     return result;
 }

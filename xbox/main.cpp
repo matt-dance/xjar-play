@@ -64,8 +64,18 @@ struct PadSample {
     std::int16_t ry = 0;
 };
 
-std::int16_t toAxis(double v) noexcept {
-    const double c = std::clamp(v, -1.0, 1.0);
+std::int16_t toAxis(double v, int deadzonePct = 0) noexcept {
+    double c = std::clamp(v, -1.0, 1.0);
+    if (deadzonePct > 0) {
+        const double dz = std::clamp(deadzonePct, 0, 30) / 100.0;
+        const double mag = std::abs(c);
+        if (mag <= dz) {
+            c = 0.0;
+        } else {
+            const double scaled = (mag - dz) / (1.0 - dz);
+            c = c < 0.0 ? -scaled : scaled;
+        }
+    }
     return static_cast<std::int16_t>(std::lround(c * 32767.0));
 }
 
@@ -74,7 +84,21 @@ std::uint8_t toTrigger(double v) noexcept {
     return static_cast<std::uint8_t>(std::lround(c * 255.0));
 }
 
-PadSample readReading(const Gamepad& device) {
+std::string queryClockText() {
+    wchar_t time[32]{};
+    if (!GetTimeFormatEx(LOCALE_NAME_USER_DEFAULT, TIME_NOSECONDS, nullptr, nullptr, time,
+                         static_cast<int>(std::size(time)))) {
+        return {};
+    }
+    const int n = WideCharToMultiByte(CP_UTF8, 0, time, -1, nullptr, 0, nullptr, nullptr);
+    if (n <= 1) return {};
+    std::string out(static_cast<std::size_t>(n), '\0');
+    WideCharToMultiByte(CP_UTF8, 0, time, -1, out.data(), n, nullptr, nullptr);
+    out.pop_back();
+    return out;
+}
+
+PadSample readReading(const Gamepad& device, int deadzonePct = 0) {
     PadSample s{};
     const auto r = device.GetCurrentReading();
     s.device = device;
@@ -101,10 +125,10 @@ PadSample readReading(const Gamepad& device) {
     }
     s.lt = toTrigger(r.LeftTrigger);
     s.rt = toTrigger(r.RightTrigger);
-    s.lx = toAxis(r.LeftThumbstickX);
-    s.ly = toAxis(r.LeftThumbstickY);
-    s.rx = toAxis(r.RightThumbstickX);
-    s.ry = toAxis(r.RightThumbstickY);
+    s.lx = toAxis(r.LeftThumbstickX, deadzonePct);
+    s.ly = toAxis(r.LeftThumbstickY, deadzonePct);
+    s.rx = toAxis(r.RightThumbstickX, deadzonePct);
+    s.ry = toAxis(r.RightThumbstickY, deadzonePct);
     return s;
 }
 
@@ -165,6 +189,18 @@ public:
     void reset() noexcept {
         prevButtons_ = 0;
         prevDirs_ = 0;
+        repeatDir_ = 0;
+        repeatAtUs_ = 0;
+    }
+
+    void syncHeld(const PadSample& pad) noexcept {
+        constexpr std::int16_t kStickThreshold = 16000;
+        prevButtons_ = pad.buttons;
+        prevDirs_ = pad.buttons & (xjar::pad::kUp | xjar::pad::kDown | xjar::pad::kLeft | xjar::pad::kRight);
+        if (pad.ly > kStickThreshold) prevDirs_ |= xjar::pad::kUp;
+        if (pad.ly < -kStickThreshold) prevDirs_ |= xjar::pad::kDown;
+        if (pad.lx < -kStickThreshold) prevDirs_ |= xjar::pad::kLeft;
+        if (pad.lx > kStickThreshold) prevDirs_ |= xjar::pad::kRight;
         repeatDir_ = 0;
         repeatAtUs_ = 0;
     }
@@ -263,6 +299,7 @@ struct View : implements<View, IFrameworkViewSource, IFrameworkView> {
         });
         inputWake_ = CreateEventExW(nullptr, nullptr, 0, EVENT_MODIFY_STATE | SYNCHRONIZE);
         uiSounds_.init();
+        audio_.initEngine();
         createRenderer();
     }
 
@@ -360,6 +397,7 @@ struct View : implements<View, IFrameworkViewSource, IFrameworkView> {
         releaseExtendedExecution();
         stopInputThread();
         destroyEngine();
+        audio_.shutdown();
         uiSounds_.shutdown();
         if (inputWake_) {
             CloseHandle(inputWake_);
@@ -624,14 +662,24 @@ private:
             nextDisplayCheck_ = now + 3'000'000ULL;
         }
 
-        // Poll native Xbox OSK events and deliver text / submit / cancel into xjar-core.
+        // Poll native Xbox OSK events and deliver full text / submit / cancel into xjar-core.
         xjar::phase = "keyboard";
         if (const auto kev = keyboard_.poll(); kev.changed || kev.submitted || kev.cancelled) {
-            if (kev.changed && !kev.deltaText.empty()) {
-                xjar_push_text(engine_, kev.deltaText.c_str());
+            if (kev.changed) {
+                xjar_set_osk_text(engine_, kev.fullText.c_str());
             }
             if (kev.submitted) xjar_osk_closed(engine_, true);
             else if (kev.cancelled) xjar_osk_closed(engine_, false);
+        }
+
+        // Refresh console clock once per second for the top-right header.
+        if (now >= clockRefreshAt_) {
+            const auto text = queryClockText();
+            if (text != clockText_) {
+                clockText_ = text;
+                xjar_set_clock(engine_, clockText_.c_str());
+            }
+            clockRefreshAt_ = now + 1'000'000ULL;
         }
 
         // Poll connected controllers on UI thread (cached to avoid 250 Hz WinRT enumeration).
@@ -659,7 +707,7 @@ private:
             for (std::uint32_t i = 0; i < 4; ++i) {
                 if (!uiPads_[i]) continue;
                 try {
-                    const auto s = readReading(uiPads_[i]);
+                    const auto s = readReading(uiPads_[i], 0);
                     if (i == 0) pad0 = s;
                     if (!navPad.connected) {
                         navPad = s;
@@ -675,7 +723,7 @@ private:
             }
         }
 
-        // Require holding View + Menu together for 2 seconds to toggle the Stream Control Center.
+        // Require holding View + Menu together for 2 seconds to toggle the Quick Menu.
         constexpr std::uint64_t kChordHoldUs = 2'000'000ULL;
         constexpr std::uint64_t kChordHintDelayUs = 250'000ULL;
         const bool chordDown = focused && streaming_ && navPad.connected &&
@@ -695,6 +743,7 @@ private:
                     }
                     if (xjar_is_streaming(engine_)) {
                         xjar_toggle_control_center(engine_);
+                        uiNav_.syncHeld(navPad);
                     }
                 } else if (elapsed >= kChordHintDelayUs) {
                     const float progress = std::clamp(
@@ -713,24 +762,52 @@ private:
         }
         chordWasDown_ = chordDown;
 
+        // Direct controller chord LB + RB + View (0.25s hold) enters interactive Alt+Tab Window Switcher.
+        constexpr std::uint64_t kAltTabHoldUs = 250'000ULL;
+        const bool altTabDown = focused && streaming_ && navPad.connected && !chordDown &&
+            ((navPad.buttons & xjar::pad::kAltTabChord) == xjar::pad::kAltTabChord);
+        if (altTabDown) {
+            if (!altTabWasDown_) {
+                altTabSinceUs_ = now;
+                altTabFired_ = false;
+            }
+            if (!altTabFired_ && now >= altTabSinceUs_ && (now - altTabSinceUs_) >= kAltTabHoldUs) {
+                altTabFired_ = true;
+                if (xjar_is_streaming(engine_)) {
+                    xjar_trigger_alt_tab(engine_);
+                    uiNav_.syncHeld(navPad);
+                }
+            }
+        } else {
+            altTabSinceUs_ = 0;
+            altTabFired_ = false;
+        }
+        altTabWasDown_ = altTabDown;
+
         const bool wantGame = focused && xjar_wants_game_input(engine_);
+        const bool leftGame = prevWantGame_ && !wantGame;
+        prevWantGame_ = wantGame;
         setGameInputGate(wantGame, pad0.buttons);
+        if (leftGame) {
+            uiNav_.syncHeld(navPad);
+        }
         if (focused && !wantGame && !keyboard_.visible()) {
             uiNav_.update(engine_, navPad, now);
         } else {
             uiNav_.reset();
         }
 
-        // Run egui Launcher / stream overlay tick.
+        // Run XJAR TV UI / stream overlay tick on the exact 1920x1080 logical grid (matching XNOW Play).
         xjar::phase = "tick";
         const auto screenW = static_cast<std::uint32_t>(renderer_->width());
         const auto screenH = static_cast<std::uint32_t>(renderer_->height());
-        // Keep a consistent 1280x720 logical TV canvas at 1080p (1.5x), 1440p (2.0x), and 4K (3.0x).
-        const float ppp = std::max(1.0f, renderer_->height() / 720.0f);
+        const float ppp = std::max(0.5f, renderer_->height() / 1080.0f);
         keyboard_.setLogicalScreenSize(renderer_->width() / ppp, renderer_->height() / ppp);
 
         XjarFrame frame{};
         xjar_tick(engine_, screenW, screenH, ppp, static_cast<double>(now) * 1e-6, &frame);
+        inputDeadzone_.store(static_cast<int>(std::clamp(frame.deadzone_pct, 0u, 30u)), std::memory_order_relaxed);
+        inputVibration_.store(frame.vibration_enabled, std::memory_order_relaxed);
 
         const bool streaming = frame.streaming;
         const bool started = streaming && !streaming_;
@@ -748,7 +825,7 @@ private:
         }
         streaming_ = streaming;
 
-        // Match HDMI mode on UI thread when stream starts/ends or HDR10 metadata arrives.
+        // Match HDMI mode on UI thread when stream starts/ends, sync mode changes, or HDR10 frames arrive.
         std::tuple<int, int, bool> reqMode{};
         {
             std::lock_guard g(modeLock_);
@@ -759,7 +836,8 @@ private:
                 ? std::max(120, std::get<0>(reqMode))
                 : std::get<0>(reqMode));
         const int targetH = streaming ? std::get<1>(reqMode) : 0;
-        const bool targetHdr = streaming && (std::get<2>(reqMode) || hdrSignal_);
+        // Only switch HDMI into HDR10 once an actual HDR10 decoded frame arrives (matches XNOW Play).
+        const bool targetHdr = streaming && hdrSignal_;
         const std::tuple<int, int, bool> mode{targetFps, targetH, targetHdr};
         if (mode != displayMode_ || checkDisplay) {
             if (mode != displayMode_) {
@@ -771,17 +849,11 @@ private:
             matchDisplay(std::get<0>(mode), std::get<1>(mode), std::get<2>(mode));
         }
 
-        // Skip redundant redraws during streaming when no new decoded frame arrived.
-        if (streaming && !started && !decoder_->hasFrame()) {
-            if (frame.mesh_count == 0 && !hadOverlayMeshes_ && now < drawnAt_ + 500'000ULL) {
-                return;
-            }
-            if (frame.mesh_count > 0 && !frame.interactive_overlay && now < drawnAt_ + 250'000ULL) {
-                return;
-            }
-            if (frame.mesh_count > 0 && frame.interactive_overlay && now < drawnAt_ + 16'000ULL) {
-                return;
-            }
+        // Preserve VRR cadence: only redraw while streaming when a fresh decoded frame arrived,
+        // the overlay visibly changed/animated, meshes were cleared, or 500 ms passed.
+        if (streaming && !started && !decoder_->hasFrame() && !frame.overlay_dirty &&
+            !(frame.mesh_count == 0 && hadOverlayMeshes_) && now < drawnAt_ + 500'000ULL) {
+            return;
         }
 
         const auto drawn = renderer_->draw(frame, *decoder_);
@@ -806,7 +878,7 @@ private:
             const std::uint32_t renderUs = (drawn.decodedAtUs && shown >= drawn.decodedAtUs)
                 ? static_cast<std::uint32_t>(std::min<std::uint64_t>(shown - drawn.decodedAtUs, 1'000'000ULL))
                 : 0u;
-            xjar_note_frame_presented(engine_, renderUs, renderer_->hdrOutput());
+            xjar_note_frame_presented(engine_, renderUs, renderer_->hdrOutput(), drawn.tearingActive);
         }
     }
 
@@ -901,10 +973,12 @@ private:
                 if (cachedPads[i]) activeMask |= static_cast<std::uint16_t>(1u << i);
             }
 
+            const int deadzone = inputDeadzone_.load(std::memory_order_relaxed);
+            const bool rumbleOn = inputVibration_.load(std::memory_order_relaxed);
             for (std::uint8_t i = 0; i < 4; ++i) {
                 if (!cachedPads[i]) continue;
                 try {
-                    auto sample = readReading(cachedPads[i]);
+                    auto sample = readReading(cachedPads[i], deadzone);
                     std::uint32_t buttons = sample.buttons;
                     {
                         std::lock_guard guard(gateLock_);
@@ -937,7 +1011,13 @@ private:
                 for (std::uint8_t i = 0; i < 4; ++i) {
                     if (!cachedPads[i]) continue;
                     auto& r = rumbles_[i];
-                    if (r.dirty) {
+                    if (!rumbleOn) {
+                        if (r.dirty || r.low > 0 || r.high > 0 || r.leftTrigger > 0 || r.rightTrigger > 0) {
+                            r.low = r.high = r.leftTrigger = r.rightTrigger = 0.0;
+                            r.dirty = false;
+                            vibrate(cachedPads[i], {});
+                        }
+                    } else if (r.dirty) {
                         vibrate(cachedPads[i], {r.low, r.high, r.leftTrigger, r.rightTrigger});
                         r.dirty = false;
                     } else if ((r.low > 0 || r.high > 0 || r.leftTrigger > 0 || r.rightTrigger > 0) &&
@@ -983,8 +1063,13 @@ private:
         chordSinceUs_ = 0;
         chordFired_ = false;
         chordWasDown_ = false;
+        altTabSinceUs_ = 0;
+        altTabFired_ = false;
+        altTabWasDown_ = false;
+        prevWantGame_ = false;
         lastChordProgress_ = 0.0f;
         appSuspended_ = true;
+        audio_.suspend();
         uiSounds_.suspend();
         if (engine_) xjar_suspend(engine_);
         if (renderer_) renderer_->trim();
@@ -999,6 +1084,7 @@ private:
         if (!appSuspended_) return;
         xjar::logNote("APP resuming");
         appSuspended_ = false;
+        audio_.resume();
         uiSounds_.resume();
         refreshDisplayInfo(displayInfo_);
         displayInfo_.supports_vrr = renderer_->tearingSupported();
@@ -1006,6 +1092,7 @@ private:
         renderer_->resize(size.width, size.height);
         renderer_->notifyDisplayChanged();
         nextDisplayCheck_ = 0;
+        clockRefreshAt_ = 0;
         if (engine_) {
             xjar_set_display(engine_, &displayInfo_);
             xjar_resume(engine_);
@@ -1025,6 +1112,8 @@ private:
     std::thread inputThread_;
     HANDLE inputWake_ = nullptr;
     std::atomic_bool stopInput_{false}, windowActive_{true}, inBackground_{false}, leavingBackground_{false};
+    std::atomic_bool inputVibration_{true};
+    std::atomic_int inputDeadzone_{8};
     std::mutex gateLock_;
     PadGate gate_;
     std::mutex rumbleLock_;
@@ -1036,8 +1125,9 @@ private:
     std::atomic_bool suspending_{false}, resumed_{false};
     CoreWindow window_{nullptr};
     std::uint64_t failingSince_ = 0, rebuiltAt_ = 0, nextDisplayCheck_ = 0, settleUntil_ = 0, drawnAt_ = 0;
-    std::uint64_t uiPadsRefreshAt_ = 0, chordSinceUs_ = 0;
+    std::uint64_t uiPadsRefreshAt_ = 0, chordSinceUs_ = 0, altTabSinceUs_ = 0, clockRefreshAt_ = 0;
     std::array<Gamepad, 4> uiPads_{nullptr, nullptr, nullptr, nullptr};
+    std::string clockText_;
     bool uiHasPad_ = false;
     float lastChordProgress_ = 0.0f;
     unsigned rebuilds_ = 0;
@@ -1045,6 +1135,7 @@ private:
     UiPadNavigator uiNav_;
     bool closed_ = false, streaming_ = false, hdrSignal_ = false, appSuspended_ = false;
     bool chordWasDown_ = false, chordFired_ = false, hadOverlayMeshes_ = false;
+    bool altTabWasDown_ = false, altTabFired_ = false, prevWantGame_ = false;
     std::tuple<int, int, bool> displayMode_{};
 };
 

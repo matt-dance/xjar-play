@@ -175,6 +175,9 @@ typedef struct XjarFrame {
     bool vrr_requested;
     bool fast_refresh_requested;
     bool interactive_overlay;
+    bool overlay_dirty;
+    uint32_t deadzone_pct;
+    bool vibration_enabled;
     uint32_t upscaler; // enum XjarUpscaler
     float upscale_sharpness;
     uint32_t repaint_after_ms;
@@ -186,14 +189,17 @@ void xjar_destroy(XjarEngine *engine);
 
 // Display & lifecycle updates
 void xjar_set_display(XjarEngine *engine, const XjarDisplayInfo *display);
+void xjar_set_clock(XjarEngine *engine, const char *clock_utf8);
 void xjar_suspend(XjarEngine *engine);
 void xjar_resume(XjarEngine *engine);
 
 // UI navigation & OSK events (called on UI thread)
 void xjar_push_nav_key(XjarEngine *engine, uint32_t nav_key, bool pressed, bool repeat);
 void xjar_push_text(XjarEngine *engine, const char *text_utf8);
+void xjar_set_osk_text(XjarEngine *engine, const char *full_text_utf8);
 void xjar_osk_closed(XjarEngine *engine, bool submitted);
 void xjar_toggle_control_center(XjarEngine *engine);
+void xjar_trigger_alt_tab(XjarEngine *engine);
 void xjar_set_chord_hold_progress(XjarEngine *engine, float progress);
 
 // Real-time streaming input (thread-safe: may be called from the 250 Hz WGI gamepad thread)
@@ -206,9 +212,9 @@ void xjar_push_mouse_button(XjarEngine *engine, uint8_t button, bool pressed);
 void xjar_push_mouse_scroll(XjarEngine *engine, int16_t delta);
 
 // Stream presentation feedback from Xbox renderer
-void xjar_note_frame_presented(XjarEngine *engine, uint32_t render_us, bool hdr_active);
+void xjar_note_frame_presented(XjarEngine *engine, uint32_t render_us, bool hdr_active, bool tearing_active);
 
-// Frame step (UI thread): runs egui Launcher / stream overlay and fills out_frame.
+// Frame step (UI thread): runs XJAR TV UI / stream overlay and fills out_frame.
 bool xjar_tick(XjarEngine *engine, uint32_t screen_width, uint32_t screen_height,
                float pixels_per_point, double now_secs, XjarFrame *out_frame);
 

@@ -20,6 +20,7 @@ public:
         bool freshFrame = false;
         bool hdr = false;
         std::uint64_t decodedAtUs = 0;
+        bool tearingActive = false;
     };
 
     Renderer();
@@ -87,5 +88,7 @@ private:
     bool hasHdrMeta_ = false;
     bool wasStreaming_ = false;
     bool viewFailed_ = false;
+    bool tearingLogged_ = false;
+    bool tearingFailedLogged_ = false;
     DXGI_HDR_METADATA_HDR10 lastHdrMeta_{};
 };

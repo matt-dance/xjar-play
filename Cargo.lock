@@ -2163,7 +2163,6 @@ dependencies = [
  "image",
  "nightjar-core",
  "nightjar-desktop-config",
- "nightjar-desktop-ui",
  "nightjar-policy",
  "ring",
  "rubylight-native-api",

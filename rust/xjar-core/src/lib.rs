@@ -6,6 +6,7 @@ mod egui_frame;
 mod ffi_types;
 mod mdns;
 mod stream;
+mod ui;
 
 use std::ffi::{CStr, c_char};
 use std::path::PathBuf;
@@ -66,6 +67,16 @@ pub unsafe extern "C" fn xjar_set_display(
 }
 
 #[unsafe(no_mangle)]
+pub unsafe extern "C" fn xjar_set_clock(engine: *mut XjarEngine, clock_utf8: *const c_char) {
+    if engine.is_null() || clock_utf8.is_null() {
+        return;
+    }
+    // SAFETY: caller passes a valid NUL-terminated UTF-8 string on the UI thread.
+    let s = unsafe { CStr::from_ptr(clock_utf8) }.to_string_lossy();
+    unsafe { (*engine).inner.set_clock(s.as_ref()) };
+}
+
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn xjar_suspend(engine: *mut XjarEngine) {
     if !engine.is_null() {
         // SAFETY: caller owns `engine` on UI thread.
@@ -105,6 +116,16 @@ pub unsafe extern "C" fn xjar_push_text(engine: *mut XjarEngine, text_utf8: *con
 }
 
 #[unsafe(no_mangle)]
+pub unsafe extern "C" fn xjar_set_osk_text(engine: *mut XjarEngine, full_text_utf8: *const c_char) {
+    if engine.is_null() || full_text_utf8.is_null() {
+        return;
+    }
+    // SAFETY: `full_text_utf8` is a valid NUL-terminated string.
+    let s = unsafe { CStr::from_ptr(full_text_utf8) }.to_string_lossy();
+    unsafe { (*engine).inner.set_osk_text(s.as_ref()) };
+}
+
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn xjar_osk_closed(engine: *mut XjarEngine, submitted: bool) {
     if !engine.is_null() {
         unsafe { (*engine).inner.osk_closed(submitted) };
@@ -115,6 +136,13 @@ pub unsafe extern "C" fn xjar_osk_closed(engine: *mut XjarEngine, submitted: boo
 pub unsafe extern "C" fn xjar_toggle_control_center(engine: *mut XjarEngine) {
     if !engine.is_null() {
         unsafe { (*engine).inner.toggle_control_center() };
+    }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn xjar_trigger_alt_tab(engine: *mut XjarEngine) {
+    if !engine.is_null() {
+        unsafe { (*engine).inner.trigger_alt_tab() };
     }
 }
 
@@ -190,9 +218,14 @@ pub unsafe extern "C" fn xjar_note_frame_presented(
     engine: *mut XjarEngine,
     render_us: u32,
     hdr_active: bool,
+    tearing_active: bool,
 ) {
     if !engine.is_null() {
-        unsafe { (*engine).inner.note_frame_presented(render_us, hdr_active) };
+        unsafe {
+            (*engine)
+                .inner
+                .note_frame_presented(render_us, hdr_active, tearing_active)
+        };
     }
 }
 

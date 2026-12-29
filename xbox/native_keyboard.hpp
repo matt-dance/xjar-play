@@ -18,8 +18,8 @@ public:
 
     void attach(winrt::Windows::UI::Core::CoreWindow const& window);
     void setLogicalScreenSize(float logicalW, float logicalH) noexcept {
-        logicalW_ = logicalW > 1.0f ? logicalW : 1280.0f;
-        logicalH_ = logicalH > 1.0f ? logicalH : 720.0f;
+        logicalW_ = logicalW > 1.0f ? logicalW : 1920.0f;
+        logicalH_ = logicalH > 1.0f ? logicalH : 1080.0f;
     }
     void show(const std::string& initialUtf8, float boxX, float boxY, float boxW, float boxH);
     void hide();
@@ -33,9 +33,9 @@ private:
     std::wstring text_;
     std::wstring appended_;
     int caret_ = 0;
-    float logicalW_ = 1280.0f;
-    float logicalH_ = 720.0f;
-    float boxX_ = 128.0f, boxY_ = 140.0f, boxW_ = 640.0f, boxH_ = 48.0f;
+    float logicalW_ = 1920.0f;
+    float logicalH_ = 1080.0f;
+    float boxX_ = 128.0f, boxY_ = 132.0f, boxW_ = 1664.0f, boxH_ = 58.0f;
     bool visible_ = false;
     bool changed_ = false;
     bool submitted_ = false;

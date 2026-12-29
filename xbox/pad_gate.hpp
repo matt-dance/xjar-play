@@ -20,9 +20,10 @@ constexpr std::uint32_t kB     = 0x2000;
 constexpr std::uint32_t kX     = 0x4000;
 constexpr std::uint32_t kY     = 0x8000;
 constexpr std::uint32_t kChord = kBack | kStart;
+constexpr std::uint32_t kAltTabChord = kLB | kRB | kBack;
 } // namespace xjar::pad
 
-// Blocks View+Menu chord and buttons held across menu exit from leaking into the streamed game.
+// Blocks View+Menu / LB+RB+View chords and buttons held across menu exit from leaking into the streamed game.
 class PadGate {
 public:
     void open(std::uint32_t buttonsDown) noexcept {
@@ -35,6 +36,7 @@ public:
     std::uint32_t filter(std::uint32_t buttons) noexcept {
         held_ &= buttons;
         if ((buttons & xjar::pad::kChord) == xjar::pad::kChord) held_ |= xjar::pad::kChord;
+        if ((buttons & xjar::pad::kAltTabChord) == xjar::pad::kAltTabChord) held_ |= xjar::pad::kAltTabChord;
         return buttons & ~held_;
     }
 
