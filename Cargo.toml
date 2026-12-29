@@ -7,7 +7,6 @@ members = [
     "nightjar/traverse",
     "nightjar/client",
     "nightjar/desktop-config",
-    "nightjar/desktop-ui",
     "rust/xjar-core",
 ]
 default-members = ["rust/xjar-core"]
@@ -58,8 +57,6 @@ opt-level = 2
 [profile.dev.package.harfrust]
 opt-level = 2
 [profile.dev.package.skrifa]
-opt-level = 2
-[profile.dev.package.nightjar-desktop-ui]
 opt-level = 2
 
 [patch.crates-io]

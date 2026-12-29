@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-only
 // XJAR Play Xbox Series X|S / Xbox One UWP shell.
 // Combines xnow-play's proven CoreApplication / 250 Hz WGI / HDR10 / VRR / device-lost shell
-// with the Rust xjar-core engine (nightjar-core + nightjar-desktop-ui TV mode).
+// with the Rust xjar-core engine (nightjar-core + XNOW Play-aligned egui TV shell).
 #include <unknwn.h> // before C++/WinRT for classic COM interop
 #include "audio_output.hpp"
 #include "console.hpp"
@@ -194,13 +194,18 @@ public:
     }
 
     void syncHeld(const PadSample& pad) noexcept {
-        constexpr std::int16_t kStickThreshold = 16000;
+        constexpr int kStickThreshold = 16000;
         prevButtons_ = pad.buttons;
         prevDirs_ = pad.buttons & (xjar::pad::kUp | xjar::pad::kDown | xjar::pad::kLeft | xjar::pad::kRight);
-        if (pad.ly > kStickThreshold) prevDirs_ |= xjar::pad::kUp;
-        if (pad.ly < -kStickThreshold) prevDirs_ |= xjar::pad::kDown;
-        if (pad.lx < -kStickThreshold) prevDirs_ |= xjar::pad::kLeft;
-        if (pad.lx > kStickThreshold) prevDirs_ |= xjar::pad::kRight;
+        if ((prevDirs_ & (xjar::pad::kUp | xjar::pad::kDown | xjar::pad::kLeft | xjar::pad::kRight)) == 0) {
+            const int ax = std::abs(static_cast<int>(pad.lx));
+            const int ay = std::abs(static_cast<int>(pad.ly));
+            if (ax > kStickThreshold && ax >= ay) {
+                prevDirs_ |= pad.lx < 0 ? xjar::pad::kLeft : xjar::pad::kRight;
+            } else if (ay > kStickThreshold) {
+                prevDirs_ |= pad.ly > 0 ? xjar::pad::kUp : xjar::pad::kDown;
+            }
+        }
         repeatDir_ = 0;
         repeatAtUs_ = 0;
     }
@@ -210,13 +215,18 @@ public:
             reset();
             return;
         }
-        // Combine D-pad and left stick into 4 directional bits.
-        constexpr std::int16_t kStickThreshold = 16000;
+        // D-pad takes priority; left stick uses dominant-axis filtering to prevent diagonal jumps.
+        constexpr int kStickThreshold = 16000;
         std::uint32_t dirs = pad.buttons & (xjar::pad::kUp | xjar::pad::kDown | xjar::pad::kLeft | xjar::pad::kRight);
-        if (pad.ly > kStickThreshold) dirs |= xjar::pad::kUp;
-        if (pad.ly < -kStickThreshold) dirs |= xjar::pad::kDown;
-        if (pad.lx < -kStickThreshold) dirs |= xjar::pad::kLeft;
-        if (pad.lx > kStickThreshold) dirs |= xjar::pad::kRight;
+        if (dirs == 0) {
+            const int ax = std::abs(static_cast<int>(pad.lx));
+            const int ay = std::abs(static_cast<int>(pad.ly));
+            if (ax > kStickThreshold && ax >= ay) {
+                dirs |= pad.lx < 0 ? xjar::pad::kLeft : xjar::pad::kRight;
+            } else if (ay > kStickThreshold) {
+                dirs |= pad.ly > 0 ? xjar::pad::kUp : xjar::pad::kDown;
+            }
+        }
 
         const std::pair<std::uint32_t, std::uint32_t> kDirMap[] = {
             {xjar::pad::kUp, XJAR_NAV_UP},
@@ -230,13 +240,13 @@ public:
             if (isDown && !wasDown) {
                 xjar_push_nav_key(engine, nav, true, false);
                 repeatDir_ = bit;
-                repeatAtUs_ = nowUs + 380000ULL; // initial repeat delay
+                repeatAtUs_ = nowUs + 260000ULL; // initial repeat delay (matches XNOW Play)
             } else if (!isDown && wasDown) {
                 xjar_push_nav_key(engine, nav, false, false);
                 if (repeatDir_ == bit) repeatDir_ = 0;
             } else if (isDown && repeatDir_ == bit && nowUs >= repeatAtUs_) {
                 xjar_push_nav_key(engine, nav, true, true);
-                repeatAtUs_ = nowUs + 110000ULL;
+                repeatAtUs_ = nowUs + 85000ULL;
             }
         }
         prevDirs_ = dirs;
@@ -298,6 +308,17 @@ struct View : implements<View, IFrameworkViewSource, IFrameworkView> {
             xjar::logNote("APP leaving background");
         });
         inputWake_ = CreateEventExW(nullptr, nullptr, 0, EVENT_MODIFY_STATE | SYNCHRONIZE);
+        try {
+            padAddedToken_ = Gamepad::GamepadAdded([this](auto&&, auto&&) {
+                uiPadsDirty_.store(true, std::memory_order_release);
+                inputPadsDirty_.store(true, std::memory_order_release);
+            });
+            padRemovedToken_ = Gamepad::GamepadRemoved([this](auto&&, auto&&) {
+                uiPadsDirty_.store(true, std::memory_order_release);
+                inputPadsDirty_.store(true, std::memory_order_release);
+            });
+            padEventsRegistered_ = true;
+        } catch (const hresult_error&) {}
         uiSounds_.init();
         audio_.initEngine();
         createRenderer();
@@ -396,6 +417,13 @@ struct View : implements<View, IFrameworkViewSource, IFrameworkView> {
     void Uninitialize() {
         releaseExtendedExecution();
         stopInputThread();
+        if (padEventsRegistered_) {
+            try {
+                Gamepad::GamepadAdded(padAddedToken_);
+                Gamepad::GamepadRemoved(padRemovedToken_);
+            } catch (const hresult_error&) {}
+            padEventsRegistered_ = false;
+        }
         destroyEngine();
         audio_.shutdown();
         uiSounds_.shutdown();
@@ -414,7 +442,8 @@ struct View : implements<View, IFrameworkViewSource, IFrameworkView> {
         const auto dispatcher = CoreWindow::GetForCurrentThread().Dispatcher();
         while (!closed_) {
             if (streaming_ && !inBackground_.load(std::memory_order_acquire) && !appSuspended_ && decoder_) {
-                decoder_->waitForFrame(4);
+                const unsigned waitMs = (prevWantGame_ && !chordWasDown_) ? 16u : 8u;
+                decoder_->waitForFrame(waitMs);
             }
             xjar::phase = "events";
             dispatcher.ProcessEvents(CoreProcessEventsOption::ProcessAllIfPresent);
@@ -682,23 +711,20 @@ private:
             clockRefreshAt_ = now + 1'000'000ULL;
         }
 
-        // Poll connected controllers on UI thread (cached to avoid 250 Hz WinRT enumeration).
+        // Refresh UI controller list only on GamepadAdded / GamepadRemoved or read error.
         xjar::phase = "navigation";
         const bool focused = windowActive_.load(std::memory_order_acquire);
-        if (focused && (now >= uiPadsRefreshAt_ || !uiHasPad_)) {
+        if (focused && uiPadsDirty_.exchange(false, std::memory_order_acq_rel)) {
             try {
                 const auto pads = Gamepad::Gamepads();
                 const std::uint32_t count = std::min<std::uint32_t>(pads.Size(), 4u);
-                uiHasPad_ = false;
                 for (std::uint32_t i = 0; i < 4; ++i) {
                     uiPads_[i] = i < count ? pads.GetAt(i) : Gamepad{nullptr};
-                    if (uiPads_[i]) uiHasPad_ = true;
                 }
             } catch (const hresult_error&) {
                 uiPads_ = {nullptr, nullptr, nullptr, nullptr};
-                uiHasPad_ = false;
+                uiPadsDirty_.store(true, std::memory_order_release);
             }
-            uiPadsRefreshAt_ = now + 500'000ULL;
         }
 
         PadSample pad0{};
@@ -718,7 +744,7 @@ private:
                     }
                 } catch (const hresult_error&) {
                     uiPads_[i] = nullptr;
-                    uiPadsRefreshAt_ = 0;
+                    uiPadsDirty_.store(true, std::memory_order_release);
                 }
             }
         }
@@ -928,7 +954,6 @@ private:
         };
         std::array<Gamepad, 4> cachedPads{nullptr, nullptr, nullptr, nullptr};
         std::array<SentPad, 4> lastSent{};
-        std::uint64_t padRefreshAt = 0;
 
         auto quietAll = [&] {
             for (auto& p : cachedPads) {
@@ -946,14 +971,14 @@ private:
                 quietAll();
                 cachedPads = {nullptr, nullptr, nullptr, nullptr};
                 lastSent = {};
-                padRefreshAt = 0;
+                inputPadsDirty_.store(true, std::memory_order_release);
                 if (inputWake_) WaitForSingleObjectEx(inputWake_, 200, FALSE);
                 else std::this_thread::sleep_for(std::chrono::milliseconds(16));
                 continue;
             }
 
             const auto now = xjar::clockUs();
-            if (now >= padRefreshAt) {
+            if (inputPadsDirty_.exchange(false, std::memory_order_acq_rel)) {
                 try {
                     const auto pads = Gamepad::Gamepads();
                     const std::uint32_t count = std::min<std::uint32_t>(pads.Size(), 4u);
@@ -964,8 +989,8 @@ private:
                 } catch (const hresult_error&) {
                     cachedPads = {nullptr, nullptr, nullptr, nullptr};
                     lastSent = {};
+                    inputPadsDirty_.store(true, std::memory_order_release);
                 }
-                padRefreshAt = now + 1'000'000ULL;
             }
 
             std::uint16_t activeMask = 0;
@@ -1123,12 +1148,15 @@ private:
     std::mutex suspendLock_;
     SuspendingDeferral suspend_{nullptr};
     std::atomic_bool suspending_{false}, resumed_{false};
+    std::atomic_bool uiPadsDirty_{true}, inputPadsDirty_{true};
     CoreWindow window_{nullptr};
     std::uint64_t failingSince_ = 0, rebuiltAt_ = 0, nextDisplayCheck_ = 0, settleUntil_ = 0, drawnAt_ = 0;
-    std::uint64_t uiPadsRefreshAt_ = 0, chordSinceUs_ = 0, altTabSinceUs_ = 0, clockRefreshAt_ = 0;
+    std::uint64_t chordSinceUs_ = 0, altTabSinceUs_ = 0, clockRefreshAt_ = 0;
     std::array<Gamepad, 4> uiPads_{nullptr, nullptr, nullptr, nullptr};
+    winrt::event_token padAddedToken_{};
+    winrt::event_token padRemovedToken_{};
+    bool padEventsRegistered_ = false;
     std::string clockText_;
-    bool uiHasPad_ = false;
     float lastChordProgress_ = 0.0f;
     unsigned rebuilds_ = 0;
     XjarDisplayInfo displayInfo_{};

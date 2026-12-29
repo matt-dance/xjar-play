@@ -481,15 +481,16 @@ pub fn hints(p: &Painter, items: &[Hint<'_>], mut x: f32, cy: f32, align: Align2
     let between = 30.0;
     let font = font_small();
     let mut total = 0.0;
-    let mut label_ws = Vec::with_capacity(items.len());
+    let mut galleys = Vec::with_capacity(items.len());
     for (i, h) in items.iter().enumerate() {
-        let lw = measure(p, h.label, &font);
-        label_ws.push(lw);
+        let g = p.layout_no_wrap(h.label.to_owned(), font.clone(), INK);
+        let lw = g.size().x.ceil();
+        galleys.push(g);
         if i > 0 {
             total += between;
         }
-        for (gi, g) in h.glyphs.iter().enumerate() {
-            total += g.width() + if gi + 1 < h.glyphs.len() { 6.0 } else { 0.0 };
+        for (gi, gl) in h.glyphs.iter().enumerate() {
+            total += gl.width() + if gi + 1 < h.glyphs.len() { 6.0 } else { 0.0 };
         }
         total += inner + lw;
     }
@@ -498,13 +499,14 @@ pub fn hints(p: &Painter, items: &[Hint<'_>], mut x: f32, cy: f32, align: Align2
     } else if align == Align2::CENTER_CENTER {
         x -= total * 0.5;
     }
-    for (i, h) in items.iter().enumerate() {
-        for (gi, g) in h.glyphs.iter().enumerate() {
-            x += glyph(p, *g, x, cy) + if gi + 1 < h.glyphs.len() { 6.0 } else { 0.0 };
+    for (h, galley) in items.iter().zip(galleys) {
+        for (gi, gl) in h.glyphs.iter().enumerate() {
+            x += glyph(p, *gl, x, cy) + if gi + 1 < h.glyphs.len() { 6.0 } else { 0.0 };
         }
         x += inner;
-        p.text(pos2(x, cy), Align2::LEFT_CENTER, h.label, font.clone(), INK);
-        x += label_ws[i] + between;
+        let sz = galley.size();
+        p.galley(pos2(x, cy - sz.y * 0.5), galley, INK);
+        x += sz.x.ceil() + between;
     }
     total
 }
@@ -582,7 +584,6 @@ pub fn artwork_uncropped(p: &Painter, tex: &TextureHandle, rect: Rect, radius: f
     let full = rect;
     cover_crop(&clipped, tex, full, opacity);
     if w > rect.width() * 0.97 && h > rect.height() * 0.97 {
-        stroke(p, rect, radius, 1.0, Color32::TRANSPARENT);
         return;
     }
     fill(p, rect, radius, alpha(SHELL, 0.72 * opacity));

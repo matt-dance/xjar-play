@@ -19,13 +19,6 @@ enum XjarVideoCodec {
     XJAR_CODEC_AV1 = 3,
 };
 
-// Spatial upscaler selection matching Nightjar's upscale.hlsl.
-enum XjarUpscaler {
-    XJAR_UPSCALE_BILINEAR = 0,
-    XJAR_UPSCALE_FSR1 = 1,
-    XJAR_UPSCALE_SGSR1 = 2,
-};
-
 // Console hardware class detected via GetGamingDeviceModelInformation.
 enum XjarConsoleKind {
     XJAR_CONSOLE_UNKNOWN = 0,
@@ -178,8 +171,6 @@ typedef struct XjarFrame {
     bool overlay_dirty;
     uint32_t deadzone_pct;
     bool vibration_enabled;
-    uint32_t upscaler; // enum XjarUpscaler
-    float upscale_sharpness;
     uint32_t repaint_after_ms;
 } XjarFrame;
 

@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-only
-//! Packs egui `FullOutput` (texture deltas + tessellated meshes) into stable flat buffers for D3D11.
+//! Zero-allocation flat-buffer packer for egui `FullOutput` with cached rebinding for idle overlays.
 
 use egui::epaint::{ImageData, Primitive};
 use egui::{ClippedPrimitive, TextureId, TexturesDelta};
@@ -23,27 +23,59 @@ struct OwnedTextureUpload {
     rgba: Vec<u8>,
 }
 
-struct OwnedMesh {
+struct MeshSpan {
     texture_id: u64,
     clip_min_x: f32,
     clip_min_y: f32,
     clip_max_x: f32,
     clip_max_y: f32,
-    vertices: Vec<XjarVertex>,
-    indices: Vec<u32>,
+    vertex_start: usize,
+    vertex_count: u32,
+    index_start: usize,
+    index_count: u32,
 }
 
-/// Reusable frame staging buffers that back the pointers in `XjarFrame` until the next `pack()`.
+/// Reusable flat staging buffers that back `XjarFrame` pointers without per-frame heap churn.
 #[derive(Default)]
 pub struct FramePacker {
     uploads: Vec<OwnedTextureUpload>,
     textures_set: Vec<XjarTextureDelta>,
     textures_free: Vec<u64>,
-    owned_meshes: Vec<OwnedMesh>,
+    vertices: Vec<XjarVertex>,
+    indices: Vec<u32>,
+    spans: Vec<MeshSpan>,
     meshes: Vec<XjarMesh>,
 }
 
 impl FramePacker {
+    pub fn clear(&mut self) {
+        self.uploads.clear();
+        self.textures_set.clear();
+        self.textures_free.clear();
+        self.vertices.clear();
+        self.indices.clear();
+        self.spans.clear();
+        self.meshes.clear();
+    }
+
+    /// Re-attaches the previous frame's packed meshes with zero texture deltas so unchanged
+    /// in-stream overlays skip `egui` layout, tessellation, and vertex packing completely.
+    pub fn rebind_cached(&mut self, out: &mut XjarFrame) -> bool {
+        if self.meshes.is_empty() {
+            return false;
+        }
+        self.uploads.clear();
+        self.textures_set.clear();
+        self.textures_free.clear();
+        out.textures_set = std::ptr::null();
+        out.textures_set_count = 0;
+        out.textures_free = std::ptr::null();
+        out.textures_free_count = 0;
+        out.meshes = self.meshes.as_ptr();
+        out.mesh_count = self.meshes.len();
+        true
+    }
+
     pub fn pack(
         &mut self,
         textures_delta: &mut TexturesDelta,
@@ -54,7 +86,9 @@ impl FramePacker {
         self.uploads.clear();
         self.textures_set.clear();
         self.textures_free.clear();
-        self.owned_meshes.clear();
+        self.vertices.clear();
+        self.indices.clear();
+        self.spans.clear();
         self.meshes.clear();
 
         for (id, deltas) in &textures_delta.set {
@@ -111,10 +145,11 @@ impl FramePacker {
                 if mesh.vertices.is_empty() || mesh.indices.is_empty() {
                     continue;
                 }
-                let mut vertices = Vec::with_capacity(mesh.vertices.len());
+                let vertex_start = self.vertices.len();
+                let index_start = self.indices.len();
                 for v in &mesh.vertices {
                     let c = v.color.to_array();
-                    vertices.push(XjarVertex {
+                    self.vertices.push(XjarVertex {
                         pos_x: v.pos.x * ppp,
                         pos_y: v.pos.y * ppp,
                         uv_x: v.uv.x,
@@ -125,29 +160,33 @@ impl FramePacker {
                         a: c[3],
                     });
                 }
-                self.owned_meshes.push(OwnedMesh {
+                self.indices.extend_from_slice(&mesh.indices);
+                self.spans.push(MeshSpan {
                     texture_id: texture_id_u64(mesh.texture_id),
                     clip_min_x: (clipped.clip_rect.min.x * ppp).max(0.0),
                     clip_min_y: (clipped.clip_rect.min.y * ppp).max(0.0),
                     clip_max_x: (clipped.clip_rect.max.x * ppp).max(0.0),
                     clip_max_y: (clipped.clip_rect.max.y * ppp).max(0.0),
-                    vertices,
-                    indices: mesh.indices.clone(),
+                    vertex_start,
+                    vertex_count: mesh.vertices.len() as u32,
+                    index_start,
+                    index_count: mesh.indices.len() as u32,
                 });
             }
         }
 
-        for m in &self.owned_meshes {
+        // Build C pointer table after `vertices` and `indices` stop reallocating.
+        for s in &self.spans {
             self.meshes.push(XjarMesh {
-                texture_id: m.texture_id,
-                clip_min_x: m.clip_min_x,
-                clip_min_y: m.clip_min_y,
-                clip_max_x: m.clip_max_x,
-                clip_max_y: m.clip_max_y,
-                vertices: m.vertices.as_ptr(),
-                vertex_count: m.vertices.len() as u32,
-                indices: m.indices.as_ptr(),
-                index_count: m.indices.len() as u32,
+                texture_id: s.texture_id,
+                clip_min_x: s.clip_min_x,
+                clip_min_y: s.clip_min_y,
+                clip_max_x: s.clip_max_x,
+                clip_max_y: s.clip_max_y,
+                vertices: self.vertices[s.vertex_start..].as_ptr(),
+                vertex_count: s.vertex_count,
+                indices: self.indices[s.index_start..].as_ptr(),
+                index_count: s.index_count,
             });
         }
 
@@ -169,5 +208,48 @@ impl FramePacker {
             self.meshes.as_ptr()
         };
         out.mesh_count = self.meshes.len();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use egui::epaint::Vertex;
+    use egui::{Color32, Mesh, Rect, pos2};
+
+    #[test]
+    fn rebind_cached_preserves_flat_mesh_pointers_without_textures() {
+        let mut packer = FramePacker::default();
+        let mut empty_frame = XjarFrame::default();
+        assert!(!packer.rebind_cached(&mut empty_frame));
+
+        let mut mesh = Mesh::default();
+        mesh.vertices.push(Vertex { pos: pos2(0.0, 0.0), uv: pos2(0.0, 0.0), color: Color32::WHITE });
+        mesh.vertices.push(Vertex { pos: pos2(10.0, 0.0), uv: pos2(1.0, 0.0), color: Color32::WHITE });
+        mesh.vertices.push(Vertex { pos: pos2(0.0, 10.0), uv: pos2(0.0, 1.0), color: Color32::WHITE });
+        mesh.indices.extend_from_slice(&[0, 1, 2]);
+        let primitives = vec![ClippedPrimitive {
+            clip_rect: Rect::from_min_max(pos2(0.0, 0.0), pos2(100.0, 100.0)),
+            primitive: Primitive::Mesh(mesh),
+        }];
+        let mut delta = TexturesDelta::default();
+        let mut frame = XjarFrame::default();
+        packer.pack(&mut delta, &primitives, 2.0, &mut frame);
+        assert_eq!(frame.mesh_count, 1);
+
+        let mut cached = XjarFrame::default();
+        assert!(packer.rebind_cached(&mut cached));
+        assert_eq!(cached.mesh_count, 1);
+        assert_eq!(cached.textures_set_count, 0);
+        assert_eq!(cached.textures_free_count, 0);
+        assert_eq!(cached.meshes, frame.meshes);
+        unsafe {
+            assert_eq!((*cached.meshes).vertex_count, 3);
+            assert_eq!((*cached.meshes).index_count, 3);
+            assert_eq!((*(*cached.meshes).vertices.add(1)).pos_x, 20.0);
+        }
+
+        packer.clear();
+        assert!(!packer.rebind_cached(&mut cached));
     }
 }

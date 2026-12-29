@@ -8,10 +8,6 @@ pub const XJAR_CODEC_H264: u32 = 1;
 pub const XJAR_CODEC_HEVC: u32 = 2;
 pub const XJAR_CODEC_AV1: u32 = 3;
 
-pub const XJAR_UPSCALE_BILINEAR: u32 = 0;
-pub const XJAR_UPSCALE_FSR1: u32 = 1;
-pub const XJAR_UPSCALE_SGSR1: u32 = 2;
-
 pub const XJAR_CONSOLE_UNKNOWN: u32 = 0;
 pub const XJAR_CONSOLE_XBOX_ONE: u32 = 1;
 pub const XJAR_CONSOLE_SERIES_S: u32 = 2;
@@ -214,8 +210,6 @@ pub struct XjarFrame {
     pub overlay_dirty: bool,
     pub deadzone_pct: u32,
     pub vibration_enabled: bool,
-    pub upscaler: u32,
-    pub upscale_sharpness: f32,
     pub repaint_after_ms: u32,
 }
 
@@ -238,8 +232,6 @@ impl Default for XjarFrame {
             overlay_dirty: false,
             deadzone_pct: 8,
             vibration_enabled: true,
-            upscaler: XJAR_UPSCALE_BILINEAR,
-            upscale_sharpness: 0.2,
             repaint_after_ms: 16,
         }
     }

@@ -56,7 +56,7 @@ set_source_files_properties(${LOGOS} PROPERTIES VS_DEPLOYMENT_CONTENT 1 VS_DEPLO
 set_source_files_properties(${SOUNDS} PROPERTIES VS_DEPLOYMENT_CONTENT 1 VS_DEPLOYMENT_LOCATION "Assets\\Sounds")
 set_source_files_properties(${NOTICES} PROPERTIES VS_DEPLOYMENT_CONTENT 1 VS_DEPLOYMENT_LOCATION "")
 
-# Compile HLSL shaders into C headers using SM 5.0 (required by Nightjar's SGSR1 GatherGreen; supported on all Xbox consoles).
+# Compile HLSL shaders into C headers using SM 5.0 (supported on all Xbox consoles).
 if(NOT FXC)
     set(KITS "$ENV{ProgramFiles\(x86\)}")
     file(TO_CMAKE_PATH "${KITS}/Windows Kits/10/bin" KITS)
@@ -72,17 +72,10 @@ set(SHADER_DIR ${CMAKE_CURRENT_SOURCE_DIR}/shaders)
 
 add_custom_command(OUTPUT ${CMAKE_CURRENT_BINARY_DIR}/direct_vs.h
     COMMAND ${FXC} /nologo /O3 /T vs_5_0 /E vertex /Vn g_DirectVS /I ${SHADER_DIR} /Fh ${CMAKE_CURRENT_BINARY_DIR}/direct_vs.h ${SHADER_DIR}/direct.hlsl
-    DEPENDS ${SHADER_DIR}/direct.hlsl ${SHADER_DIR}/frame_warp.hlsl VERBATIM)
+    DEPENDS ${SHADER_DIR}/direct.hlsl VERBATIM)
 add_custom_command(OUTPUT ${CMAKE_CURRENT_BINARY_DIR}/direct_ps.h
     COMMAND ${FXC} /nologo /O3 /T ps_5_0 /E draw /Vn g_DirectPS /I ${SHADER_DIR} /Fh ${CMAKE_CURRENT_BINARY_DIR}/direct_ps.h ${SHADER_DIR}/direct.hlsl
-    DEPENDS ${SHADER_DIR}/direct.hlsl ${SHADER_DIR}/frame_warp.hlsl VERBATIM)
-
-add_custom_command(OUTPUT ${CMAKE_CURRENT_BINARY_DIR}/upscale_vs.h
-    COMMAND ${FXC} /nologo /O3 /T vs_5_0 /E vertex /Vn g_UpscaleVS /Fh ${CMAKE_CURRENT_BINARY_DIR}/upscale_vs.h ${SHADER_DIR}/upscale.hlsl
-    DEPENDS ${SHADER_DIR}/upscale.hlsl VERBATIM)
-add_custom_command(OUTPUT ${CMAKE_CURRENT_BINARY_DIR}/upscale_ps.h
-    COMMAND ${FXC} /nologo /O3 /T ps_5_0 /E fragment /Vn g_UpscalePS /Fh ${CMAKE_CURRENT_BINARY_DIR}/upscale_ps.h ${SHADER_DIR}/upscale.hlsl
-    DEPENDS ${SHADER_DIR}/upscale.hlsl VERBATIM)
+    DEPENDS ${SHADER_DIR}/direct.hlsl VERBATIM)
 
 add_custom_command(OUTPUT ${CMAKE_CURRENT_BINARY_DIR}/egui_vs.h
     COMMAND ${FXC} /nologo /O3 /T vs_5_0 /E EguiVS /Vn g_EguiVS /Fh ${CMAKE_CURRENT_BINARY_DIR}/egui_vs.h ${SHADER_DIR}/egui.hlsl
@@ -94,8 +87,6 @@ add_custom_command(OUTPUT ${CMAKE_CURRENT_BINARY_DIR}/egui_ps.h
 target_sources(XJAR PRIVATE
     ${CMAKE_CURRENT_BINARY_DIR}/direct_vs.h
     ${CMAKE_CURRENT_BINARY_DIR}/direct_ps.h
-    ${CMAKE_CURRENT_BINARY_DIR}/upscale_vs.h
-    ${CMAKE_CURRENT_BINARY_DIR}/upscale_ps.h
     ${CMAKE_CURRENT_BINARY_DIR}/egui_vs.h
     ${CMAKE_CURRENT_BINARY_DIR}/egui_ps.h
 )

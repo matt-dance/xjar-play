@@ -13,7 +13,7 @@
 struct AVFrame;
 class VideoDecoder;
 
-// Pure D3D11 + DXGI renderer: Nightjar direct.hlsl + upscale.hlsl (FSR1/SGSR1) + EguiPainter (SDR/HDR10 PQ).
+// Pure D3D11 + DXGI renderer: single-pass zero-copy direct.hlsl + EguiPainter (SDR / HDR10 PQ).
 class Renderer {
 public:
     struct DrawResult {
@@ -43,16 +43,25 @@ public:
     DrawResult draw(const XjarFrame& frame, VideoDecoder& decoder);
 
 private:
+    struct alignas(16) DirectConstants {
+        float picture[2];
+        float textureSize[2];
+        std::uint32_t flags;
+        float sdrWhite;
+        float colorScale;
+        float tonemap1;
+        float tonemap2;
+        float hlgPeak;
+        float hlgGamma;
+        float padding;
+    };
+    static_assert(sizeof(DirectConstants) == 48);
+
     void bindTargets();
     void setHdrOutput(bool enable);
     void applyHdrMetadata(const AVFrame* frame);
     void clearSrvCache() noexcept;
-    void releaseUpscaleTargets() noexcept;
-    void ensureUpscaleTarget(winrt::com_ptr<ID3D11Texture2D>& tex,
-                             winrt::com_ptr<ID3D11RenderTargetView>& rtv,
-                             winrt::com_ptr<ID3D11ShaderResourceView>& srv,
-                             unsigned w, unsigned h, DXGI_FORMAT fmt);
-    DrawResult drawVideo(const XjarFrame& frame, VideoDecoder& decoder, bool& fullViewport);
+    DrawResult drawVideo(VideoDecoder& decoder, bool& fullViewport);
 
     winrt::com_ptr<ID3D11Device> device_;
     winrt::com_ptr<ID3D11DeviceContext> context_;
@@ -61,25 +70,16 @@ private:
     winrt::com_ptr<ID3D11VertexShader> directVs_;
     winrt::com_ptr<ID3D11PixelShader> directPs_;
     winrt::com_ptr<ID3D11Buffer> directCb_;
-    winrt::com_ptr<ID3D11VertexShader> upscaleVs_;
-    winrt::com_ptr<ID3D11PixelShader> upscalePs_;
-    winrt::com_ptr<ID3D11Buffer> upscaleCb_;
     winrt::com_ptr<ID3D11SamplerState> sampler_;
     std::unique_ptr<EguiPainter> egui_;
-
-    // Optional intermediate surfaces for FSR1 (EASU -> RCAS) and SGSR1 upscaling.
-    winrt::com_ptr<ID3D11Texture2D> stageTex_;
-    winrt::com_ptr<ID3D11RenderTargetView> stageRtv_;
-    winrt::com_ptr<ID3D11ShaderResourceView> stageSrv_;
-    winrt::com_ptr<ID3D11Texture2D> easuTex_;
-    winrt::com_ptr<ID3D11RenderTargetView> easuRtv_;
-    winrt::com_ptr<ID3D11ShaderResourceView> easuSrv_;
 
     HANDLE frameWaitable_ = nullptr;
     AVFrame* current_ = nullptr;
     ID3D11Texture2D* srvTexture_ = nullptr;
     std::vector<std::pair<winrt::com_ptr<ID3D11ShaderResourceView>, winrt::com_ptr<ID3D11ShaderResourceView>>> srvCache_;
 
+    DirectConstants lastDirectCb_{};
+    bool hasDirectCb_ = false;
     float width_ = 1920.0f;
     float height_ = 1080.0f;
     bool tearingSupported_ = false;

@@ -163,8 +163,14 @@ void EguiPainter::draw(const XjarFrame& frame, ID3D11RenderTargetView* target, f
     context_->Unmap(vb_.get(), 0);
     context_->Unmap(ib_.get(), 0);
 
-    const EguiConstants cb{{width, height}, hdr10 ? 1.0f : 0.0f, 203.0f};
-    context_->UpdateSubresource(constants_.get(), 0, nullptr, &cb, 0, 0);
+    if (!hasCb_ || lastCbWidth_ != width || lastCbHeight_ != height || lastCbHdr_ != hdr10) {
+        const EguiConstants cb{{width, height}, hdr10 ? 1.0f : 0.0f, 203.0f};
+        context_->UpdateSubresource(constants_.get(), 0, nullptr, &cb, 0, 0);
+        lastCbWidth_ = width;
+        lastCbHeight_ = height;
+        lastCbHdr_ = hdr10;
+        hasCb_ = true;
+    }
 
     const D3D11_VIEWPORT vp{0, 0, width, height, 0, 1};
     const float blendFactor[4] = {0, 0, 0, 0};

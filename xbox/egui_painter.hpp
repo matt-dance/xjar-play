@@ -40,4 +40,8 @@ private:
     winrt::com_ptr<ID3D11RasterizerState> raster_;
     winrt::com_ptr<ID3D11SamplerState> sampler_;
     std::unordered_map<std::uint64_t, TextureEntry> textures_;
+    float lastCbWidth_ = 0.0f;
+    float lastCbHeight_ = 0.0f;
+    bool lastCbHdr_ = false;
+    bool hasCb_ = false;
 };

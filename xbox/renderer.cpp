@@ -1,12 +1,10 @@
 // SPDX-License-Identifier: GPL-3.0-only
 // Pure D3D11 presenter combining xnow-play's proven Xbox DXGI/HDR10/VRR swapchain with
-// Nightjar's direct.hlsl, upscale.hlsl (FSR1 / SGSR1), and direct-to-PQ EguiPainter.
+// streamlined single-pass direct.hlsl and direct-to-PQ EguiPainter.
 #include "renderer.hpp"
 #include "diagnostics.hpp"
 #include "direct_ps.h"
 #include "direct_vs.h"
-#include "upscale_ps.h"
-#include "upscale_vs.h"
 #include "video_decoder.hpp"
 #include <algorithm>
 #include <cmath>
@@ -22,33 +20,6 @@ using winrt::check_hresult;
 using winrt::com_ptr;
 
 namespace {
-struct alignas(16) DirectConstants {
-    float picture[2];
-    float textureSize[2];
-    float unused;
-    std::uint32_t flags;
-    float sdrWhite;
-    float colorScale;
-    float tonemap1;
-    float tonemap2;
-    float hlgPeak;
-    float hlgGamma;
-    float warp[4];
-    float warpLens[4];
-    float warpV2[4];
-};
-static_assert(sizeof(DirectConstants) == 96);
-
-struct alignas(16) UpscaleConstants {
-    float inputSize[2];
-    float outputSize[2];
-    float edgeSharpness;
-    float sharpness;
-    std::uint32_t mode;
-    float padding;
-};
-static_assert(sizeof(UpscaleConstants) == 32);
-
 bool isHdr10Frame(const AVFrame& frame, const D3D11_TEXTURE2D_DESC& surface) noexcept {
     if (frame.color_trc == AVCOL_TRC_SMPTE2084) return true;
     return surface.Format == DXGI_FORMAT_P010 &&
@@ -106,51 +77,6 @@ DXGI_HDR_METADATA_HDR10 hdrMetadataFor(const AVFrame* frame) noexcept {
     }
     return m;
 }
-
-DirectConstants buildDirectConstants(const AVFrame& frame, const D3D11_TEXTURE2D_DESC& surface,
-                                     bool hdr10Stream, bool hdr10Swapchain) noexcept {
-    DirectConstants c{};
-    c.picture[0] = static_cast<float>(frame.width);
-    c.picture[1] = static_cast<float>(frame.height);
-    c.textureSize[0] = static_cast<float>(surface.Width);
-    c.textureSize[1] = static_cast<float>(surface.Height);
-
-    const bool ten = surface.Format == DXGI_FORMAT_P010;
-    const bool full = frame.color_range == AVCOL_RANGE_JPEG;
-    const bool bt2020 = hdr10Stream || frame.colorspace == AVCOL_SPC_BT2020_NCL ||
-                        frame.colorspace == AVCOL_SPC_BT2020_CL;
-    const bool sd = !bt2020 && (frame.colorspace == AVCOL_SPC_BT470BG || frame.colorspace == AVCOL_SPC_SMPTE170M);
-    const std::uint32_t matrixKind = bt2020 ? 2u : (sd ? 0u : 1u);
-    const bool hlg = frame.color_trc == AVCOL_TRC_ARIB_STD_B67;
-
-    std::uint32_t flags = 0;
-    if (ten) flags |= (1u << 0);
-    if (full) flags |= (1u << 1);
-    flags |= (matrixKind << 2);
-    if (hdr10Stream && hdr10Swapchain) {
-        // Native Xbox HDR10 PQ BT.2020 passthrough into R10G10B10A2_UNORM swapchain.
-        flags |= (1u << 10);
-    } else if (hdr10Stream) {
-        // Tone-map PQ BT.2020 stream to SDR sRGB BT.709 when TV is SDR.
-        flags |= (1u << 4) | (1u << 6) | (1u << 9);
-    } else if (hlg) {
-        flags |= (1u << 7) | (1u << 6) | (1u << 9);
-    } else if (!hdr10Swapchain) {
-        flags |= (1u << 9); // subtle 4x4 ordered dither on 8-bit SDR output
-    }
-    c.flags = flags;
-    c.sdrWhite = 200.0f;
-    c.colorScale = 1.0f;
-    // Extended Reinhard tone-map parameters mapping 1000-nit peak (5.0x SDR white) to 1.0.
-    constexpr float lMax = 5.0f;
-    c.tonemap1 = 1.0f / (lMax * lMax);
-    c.tonemap2 = 1.0f;
-    c.hlgPeak = 1000.0f;
-    c.hlgGamma = 1.2f;
-    c.warpLens[2] = 1.0f;
-    c.warpLens[3] = 1.0f;
-    return c;
-}
 } // namespace
 
 Renderer::Renderer() {
@@ -178,17 +104,12 @@ Renderer::Renderer() {
 
     check_hresult(device_->CreateVertexShader(g_DirectVS, sizeof(g_DirectVS), nullptr, directVs_.put()));
     check_hresult(device_->CreatePixelShader(g_DirectPS, sizeof(g_DirectPS), nullptr, directPs_.put()));
-    check_hresult(device_->CreateVertexShader(g_UpscaleVS, sizeof(g_UpscaleVS), nullptr, upscaleVs_.put()));
-    check_hresult(device_->CreatePixelShader(g_UpscalePS, sizeof(g_UpscalePS), nullptr, upscalePs_.put()));
 
     D3D11_BUFFER_DESC cb{};
     cb.ByteWidth = sizeof(DirectConstants);
     cb.Usage = D3D11_USAGE_DEFAULT;
     cb.BindFlags = D3D11_BIND_CONSTANT_BUFFER;
     check_hresult(device_->CreateBuffer(&cb, nullptr, directCb_.put()));
-
-    cb.ByteWidth = sizeof(UpscaleConstants);
-    check_hresult(device_->CreateBuffer(&cb, nullptr, upscaleCb_.put()));
 
     D3D11_SAMPLER_DESC sampler{};
     sampler.Filter = D3D11_FILTER_MIN_MAG_MIP_LINEAR;
@@ -201,7 +122,6 @@ Renderer::Renderer() {
 
 Renderer::~Renderer() {
     clearSrvCache();
-    releaseUpscaleTargets();
     av_frame_free(&current_);
     egui_.reset();
     target_ = nullptr;
@@ -221,41 +141,6 @@ void Renderer::clearSrvCache() noexcept {
     srvTexture_ = nullptr;
 }
 
-void Renderer::releaseUpscaleTargets() noexcept {
-    stageSrv_ = nullptr;
-    stageRtv_ = nullptr;
-    stageTex_ = nullptr;
-    easuSrv_ = nullptr;
-    easuRtv_ = nullptr;
-    easuTex_ = nullptr;
-}
-
-void Renderer::ensureUpscaleTarget(com_ptr<ID3D11Texture2D>& tex,
-                                   com_ptr<ID3D11RenderTargetView>& rtv,
-                                   com_ptr<ID3D11ShaderResourceView>& srv,
-                                   unsigned w, unsigned h, DXGI_FORMAT fmt) {
-    if (tex) {
-        D3D11_TEXTURE2D_DESC d{};
-        tex->GetDesc(&d);
-        if (d.Width == w && d.Height == h && d.Format == fmt && rtv && srv) return;
-    }
-    srv = nullptr;
-    rtv = nullptr;
-    tex = nullptr;
-    D3D11_TEXTURE2D_DESC d{};
-    d.Width = w;
-    d.Height = h;
-    d.MipLevels = 1;
-    d.ArraySize = 1;
-    d.Format = fmt;
-    d.SampleDesc.Count = 1;
-    d.Usage = D3D11_USAGE_DEFAULT;
-    d.BindFlags = D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE;
-    check_hresult(device_->CreateTexture2D(&d, nullptr, tex.put()));
-    check_hresult(device_->CreateRenderTargetView(tex.get(), nullptr, rtv.put()));
-    check_hresult(device_->CreateShaderResourceView(tex.get(), nullptr, srv.put()));
-}
-
 void Renderer::attach(IUnknown* window, unsigned width, unsigned height) {
     width_ = static_cast<float>(width);
     height_ = static_cast<float>(height);
@@ -269,6 +154,7 @@ void Renderer::attach(IUnknown* window, unsigned width, unsigned height) {
     hdrOutput_ = false;
     hdrRetry_ = true;
     hasHdrMeta_ = false;
+    hasDirectCb_ = false;
     if (auto factory5 = factory.try_as<IDXGIFactory5>()) {
         BOOL allow = FALSE;
         if (SUCCEEDED(factory5->CheckFeatureSupport(DXGI_FEATURE_PRESENT_ALLOW_TEARING, &allow, sizeof(allow))) && allow) {
@@ -322,7 +208,6 @@ void Renderer::resize(unsigned width, unsigned height) {
     check_hresult(swapChain_->GetDesc1(&desc));
     context_->OMSetRenderTargets(0, nullptr, nullptr);
     target_ = nullptr;
-    releaseUpscaleTargets();
     context_->ClearState();
     context_->Flush();
     check_hresult(swapChain_->ResizeBuffers(0, width, height, DXGI_FORMAT_UNKNOWN, desc.Flags));
@@ -330,6 +215,7 @@ void Renderer::resize(unsigned width, unsigned height) {
     width_ = static_cast<float>(width);
     height_ = static_cast<float>(height);
     hdrRetry_ = true;
+    hasDirectCb_ = false;
 }
 
 void Renderer::setHdrOutput(bool enable) {
@@ -353,7 +239,6 @@ void Renderer::setHdrOutput(bool enable) {
     check_hresult(swapChain_->GetDesc1(&desc));
     context_->OMSetRenderTargets(0, nullptr, nullptr);
     target_ = nullptr;
-    releaseUpscaleTargets();
     context_->ClearState();
     context_->Flush();
 
@@ -367,6 +252,7 @@ void Renderer::setHdrOutput(bool enable) {
         hdrRetry_ = false;
         hdrOutput_ = false;
         hasHdrMeta_ = false;
+        hasDirectCb_ = false;
         char note[112];
         std::snprintf(note, sizeof(note), "RENDER HDR10 swapchain switch failed hr=0x%08lx; staying SDR",
             static_cast<unsigned long>(hr));
@@ -379,6 +265,7 @@ void Renderer::setHdrOutput(bool enable) {
     check_hresult(hr);
     hdrOutput_ = enable;
     hasHdrMeta_ = false;
+    hasDirectCb_ = false;
     if (!enable) {
         if (auto sc4 = swapChain_.try_as<IDXGISwapChain4>()) {
             (void)sc4->SetHDRMetaData(DXGI_HDR_METADATA_TYPE_NONE, 0, nullptr);
@@ -416,13 +303,13 @@ Renderer::DrawResult Renderer::draw(const XjarFrame& frame, VideoDecoder& decode
         if (!wasStreaming_) {
             wasStreaming_ = true;
             hdrRetry_ = true;
+            hasDirectCb_ = false;
         }
     } else {
         wasStreaming_ = false;
         tearingLogged_ = false;
         tearingFailedLogged_ = false;
         if (hdrOutput_) setHdrOutput(false);
-        releaseUpscaleTargets();
     }
 
     if (!target_) bindTargets();
@@ -433,7 +320,7 @@ Renderer::DrawResult Renderer::draw(const XjarFrame& frame, VideoDecoder& decode
     bool fullViewport = false;
 
     if (frame.streaming) {
-        result = drawVideo(frame, decoder, fullViewport);
+        result = drawVideo(decoder, fullViewport);
         if (!fullViewport) {
             auto* rtv = target_.get();
             context_->OMSetRenderTargets(1, &rtv, nullptr);
@@ -484,7 +371,7 @@ Renderer::DrawResult Renderer::draw(const XjarFrame& frame, VideoDecoder& decode
     return result;
 }
 
-Renderer::DrawResult Renderer::drawVideo(const XjarFrame& frame, VideoDecoder& decoder, bool& fullViewport) {
+Renderer::DrawResult Renderer::drawVideo(VideoDecoder& decoder, bool& fullViewport) {
     auto next = decoder.take();
     DrawResult result{next.frame != nullptr, false, next.decodedAtUs};
     if (next.frame) {
@@ -558,17 +445,54 @@ Renderer::DrawResult Renderer::drawVideo(const XjarFrame& frame, VideoDecoder& d
         fullViewport = true;
     }
 
-    const DirectConstants dc = buildDirectConstants(*current_, surface, result.hdr, hdrOutput_);
-    context_->UpdateSubresource(directCb_.get(), 0, nullptr, &dc, 0, 0);
+    DirectConstants dc{};
+    dc.picture[0] = static_cast<float>(current_->width);
+    dc.picture[1] = static_cast<float>(current_->height);
+    dc.textureSize[0] = static_cast<float>(surface.Width);
+    dc.textureSize[1] = static_cast<float>(surface.Height);
 
-    const bool wantUpscale =
-        (frame.upscaler == XJAR_UPSCALE_FSR1 || frame.upscaler == XJAR_UPSCALE_SGSR1) &&
-        (static_cast<unsigned>(outW) > static_cast<unsigned>(current_->width) ||
-         static_cast<unsigned>(outH) > static_cast<unsigned>(current_->height));
+    const bool ten = surface.Format == DXGI_FORMAT_P010;
+    const bool full = current_->color_range == AVCOL_RANGE_JPEG;
+    const bool bt2020 = result.hdr || current_->colorspace == AVCOL_SPC_BT2020_NCL ||
+                        current_->colorspace == AVCOL_SPC_BT2020_CL;
+    const bool sd = !bt2020 && (current_->colorspace == AVCOL_SPC_BT470BG || current_->colorspace == AVCOL_SPC_SMPTE170M);
+    const std::uint32_t matrixKind = bt2020 ? 2u : (sd ? 0u : 1u);
+    const bool hlg = current_->color_trc == AVCOL_TRC_ARIB_STD_B67;
+
+    std::uint32_t flags = 0;
+    if (ten) flags |= (1u << 0);
+    if (full) flags |= (1u << 1);
+    flags |= (matrixKind << 2);
+    if (result.hdr && hdrOutput_) {
+        flags |= (1u << 10);
+    } else if (result.hdr) {
+        flags |= (1u << 4) | (1u << 6) | (1u << 9);
+    } else if (hlg) {
+        flags |= (1u << 7) | (1u << 6) | (1u << 9);
+    } else if (!hdrOutput_) {
+        flags |= (1u << 9);
+    }
+    dc.flags = flags;
+    dc.sdrWhite = 200.0f;
+    dc.colorScale = 1.0f;
+    constexpr float lMax = 5.0f;
+    dc.tonemap1 = 1.0f / (lMax * lMax);
+    dc.tonemap2 = 1.0f;
+    dc.hlgPeak = 1000.0f;
+    dc.hlgGamma = 1.2f;
+    dc.padding = 0.0f;
+
+    if (!hasDirectCb_ || std::memcmp(&dc, &lastDirectCb_, sizeof(dc)) != 0) {
+        context_->UpdateSubresource(directCb_.get(), 0, nullptr, &dc, 0, 0);
+        lastDirectCb_ = dc;
+        hasDirectCb_ = true;
+    }
 
     ID3D11ShaderResourceView* yuvSrvs[2] = {entry.first.get(), entry.second.get()};
     ID3D11Buffer* dcBuf = directCb_.get();
     ID3D11SamplerState* smp = sampler_.get();
+    auto* rtv = target_.get();
+    const D3D11_VIEWPORT vp{outX, outY, outW, outH, 0.0f, 1.0f};
 
     context_->RSSetState(nullptr);
     context_->OMSetBlendState(nullptr, nullptr, 0xffffffff);
@@ -578,37 +502,8 @@ Renderer::DrawResult Renderer::drawVideo(const XjarFrame& frame, VideoDecoder& d
     context_->GSSetShader(nullptr, nullptr, 0);
     context_->HSSetShader(nullptr, nullptr, 0);
     context_->DSSetShader(nullptr, nullptr, 0);
-
-    if (!wantUpscale) {
-        auto* rtv = target_.get();
-        const D3D11_VIEWPORT vp{outX, outY, outW, outH, 0.0f, 1.0f};
-        context_->OMSetRenderTargets(1, &rtv, nullptr);
-        context_->RSSetViewports(1, &vp);
-        context_->VSSetShader(directVs_.get(), nullptr, 0);
-        context_->VSSetConstantBuffers(0, 1, &dcBuf);
-        context_->PSSetShader(directPs_.get(), nullptr, 0);
-        context_->PSSetConstantBuffers(0, 1, &dcBuf);
-        context_->PSSetShaderResources(0, 2, yuvSrvs);
-        context_->PSSetSamplers(0, 1, &smp);
-        context_->Draw(3, 0);
-        ID3D11ShaderResourceView* none[2]{};
-        context_->PSSetShaderResources(0, 2, none);
-        context_->OMSetRenderTargets(0, nullptr, nullptr);
-        return result;
-    }
-
-    // Pass 1: YUV -> RGB into native-video-size staging texture.
-    const DXGI_FORMAT stageFmt = hdrOutput_ ? DXGI_FORMAT_R10G10B10A2_UNORM : DXGI_FORMAT_B8G8R8A8_UNORM;
-    const unsigned inW = static_cast<unsigned>(current_->width);
-    const unsigned inH = static_cast<unsigned>(current_->height);
-    const unsigned dstW = static_cast<unsigned>(outW);
-    const unsigned dstH = static_cast<unsigned>(outH);
-
-    ensureUpscaleTarget(stageTex_, stageRtv_, stageSrv_, inW, inH, stageFmt);
-    auto* stageRtv = stageRtv_.get();
-    const D3D11_VIEWPORT stageVp{0.0f, 0.0f, static_cast<float>(inW), static_cast<float>(inH), 0.0f, 1.0f};
-    context_->OMSetRenderTargets(1, &stageRtv, nullptr);
-    context_->RSSetViewports(1, &stageVp);
+    context_->OMSetRenderTargets(1, &rtv, nullptr);
+    context_->RSSetViewports(1, &vp);
     context_->VSSetShader(directVs_.get(), nullptr, 0);
     context_->VSSetConstantBuffers(0, 1, &dcBuf);
     context_->PSSetShader(directPs_.get(), nullptr, 0);
@@ -619,66 +514,12 @@ Renderer::DrawResult Renderer::drawVideo(const XjarFrame& frame, VideoDecoder& d
 
     ID3D11ShaderResourceView* none[2]{};
     context_->PSSetShaderResources(0, 2, none);
-
-    // Pass 2 (+ optional Pass 3 RCAS for FSR1): Nightjar upscale.hlsl.
-    const float sharp = std::clamp(frame.upscale_sharpness, 0.0f, 1.0f);
-    ID3D11Buffer* ucBuf = upscaleCb_.get();
-    context_->VSSetShader(upscaleVs_.get(), nullptr, 0);
-    context_->PSSetShader(upscalePs_.get(), nullptr, 0);
-    context_->PSSetConstantBuffers(0, 1, &ucBuf);
-    context_->PSSetSamplers(0, 1, &smp);
-
-    if (frame.upscaler == XJAR_UPSCALE_FSR1 && sharp > 0.01f) {
-        // EASU -> easuTex_, then RCAS -> swapchain backbuffer.
-        ensureUpscaleTarget(easuTex_, easuRtv_, easuSrv_, dstW, dstH, stageFmt);
-        UpscaleConstants uc{{static_cast<float>(inW), static_cast<float>(inH)},
-                            {static_cast<float>(dstW), static_cast<float>(dstH)},
-                            2.0f, sharp, 1u, 0.0f};
-        context_->UpdateSubresource(upscaleCb_.get(), 0, nullptr, &uc, 0, 0);
-        auto* easuRtv = easuRtv_.get();
-        auto* srcSrv = stageSrv_.get();
-        const D3D11_VIEWPORT easuVp{0.0f, 0.0f, static_cast<float>(dstW), static_cast<float>(dstH), 0.0f, 1.0f};
-        context_->OMSetRenderTargets(1, &easuRtv, nullptr);
-        context_->RSSetViewports(1, &easuVp);
-        context_->PSSetShaderResources(0, 1, &srcSrv);
-        context_->Draw(3, 0);
-        context_->PSSetShaderResources(0, 1, none);
-
-        UpscaleConstants rcas{{static_cast<float>(dstW), static_cast<float>(dstH)},
-                              {static_cast<float>(dstW), static_cast<float>(dstH)},
-                              2.0f, sharp, 2u, 0.0f};
-        context_->UpdateSubresource(upscaleCb_.get(), 0, nullptr, &rcas, 0, 0);
-        auto* backRtv = target_.get();
-        auto* easuSrv = easuSrv_.get();
-        const D3D11_VIEWPORT backVp{outX, outY, outW, outH, 0.0f, 1.0f};
-        context_->OMSetRenderTargets(1, &backRtv, nullptr);
-        context_->RSSetViewports(1, &backVp);
-        context_->PSSetShaderResources(0, 1, &easuSrv);
-        context_->Draw(3, 0);
-        context_->PSSetShaderResources(0, 1, none);
-    } else {
-        // Single-pass SGSR1 (mode=0) or FSR1 EASU without sharpening (mode=1).
-        UpscaleConstants uc{{static_cast<float>(inW), static_cast<float>(inH)},
-                            {static_cast<float>(dstW), static_cast<float>(dstH)},
-                            1.0f + sharp * 2.0f, sharp,
-                            frame.upscaler == XJAR_UPSCALE_FSR1 ? 1u : 0u, 0.0f};
-        context_->UpdateSubresource(upscaleCb_.get(), 0, nullptr, &uc, 0, 0);
-        auto* backRtv = target_.get();
-        auto* srcSrv = stageSrv_.get();
-        const D3D11_VIEWPORT backVp{outX, outY, outW, outH, 0.0f, 1.0f};
-        context_->OMSetRenderTargets(1, &backRtv, nullptr);
-        context_->RSSetViewports(1, &backVp);
-        context_->PSSetShaderResources(0, 1, &srcSrv);
-        context_->Draw(3, 0);
-        context_->PSSetShaderResources(0, 1, none);
-    }
-
     context_->OMSetRenderTargets(0, nullptr, nullptr);
     return result;
 }
 
 void Renderer::trim() noexcept {
-    releaseUpscaleTargets();
+    hasDirectCb_ = false;
     if (egui_) egui_->clearTextures();
     if (auto d = device_.try_as<IDXGIDevice3>()) d->Trim();
 }

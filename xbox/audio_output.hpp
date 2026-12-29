@@ -13,7 +13,7 @@
 struct OpusMSDecoder;
 
 // Persistent UI-thread XAudio2 engine + low-latency pull-model Opus multistream playout queue
-// (Stereo / 5.1 / 7.1, 48 kHz s16, three 256-frame blocks = ~16 ms hardware pipeline).
+// (Stereo / 5.1 / 7.1, 48 kHz s16, three 240-frame blocks = 15 ms hardware pipeline).
 class AudioOutput final : private IXAudio2VoiceCallback {
 public:
     ~AudioOutput() { shutdown(); }
@@ -32,7 +32,7 @@ public:
 
 private:
     static constexpr unsigned kBlocks = 3;
-    static constexpr unsigned kBlockFrames = 256;       // 5.3 ms @ 48 kHz (~16 ms hardware queue)
+    static constexpr unsigned kBlockFrames = 240;       // exact 5.0 ms @ 48 kHz matching Opus packet cadence (~15 ms queue)
     static constexpr unsigned kCapacityFrames = 9600;   // 200 ms @ 48 kHz ring capacity
     static constexpr unsigned kMaxChannels = 8;
     static constexpr unsigned kMaxDecodeFrames = 5760;  // up to 120 ms Opus frame @ 48 kHz

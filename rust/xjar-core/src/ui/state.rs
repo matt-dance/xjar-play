@@ -184,12 +184,6 @@ pub struct StreamOverlaySnapshot {
     pub hold_progress_step: i32, // 0..=60
 }
 
-impl StreamOverlaySnapshot {
-    pub fn any_visible(&self) -> bool {
-        self.stats_shown || self.quick_menu_open || self.alt_tab_active || self.hold_progress_step > 0
-    }
-}
-
 /// Interactive Windows Alt+Tab switcher state and wire key sequence emitter.
 #[derive(Clone, Debug, Default)]
 pub struct AltTabState {
@@ -278,6 +272,70 @@ pub fn emit_toggle_fullscreen(mut emit: impl FnMut(u16, bool, u8)) {
     emit(VK_LMENU, false, 0);
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct UiPlace {
+    pub tab: ConsoleTab,
+    pub search_bar: bool,
+    pub loading: bool,
+    pub filter: Option<String>,
+    pub search: String,
+}
+
+impl Default for UiPlace {
+    fn default() -> Self {
+        Self {
+            tab: ConsoleTab::Games,
+            search_bar: false,
+            loading: false,
+            filter: None,
+            search: String::new(),
+        }
+    }
+}
+
+impl UiPlace {
+    pub fn matches(
+        &self,
+        tab: ConsoleTab,
+        search_bar: bool,
+        loading: bool,
+        filter: Option<&str>,
+        search: &str,
+    ) -> bool {
+        self.tab == tab
+            && self.search_bar == search_bar
+            && self.loading == loading
+            && self.filter.as_deref() == filter
+            && self.search == search
+    }
+
+    pub fn update(
+        &mut self,
+        tab: ConsoleTab,
+        search_bar: bool,
+        loading: bool,
+        filter: Option<&str>,
+        search: &str,
+    ) {
+        self.tab = tab;
+        self.search_bar = search_bar;
+        self.loading = loading;
+        match (&mut self.filter, filter) {
+            (Some(dst), Some(src)) => {
+                if dst != src {
+                    dst.clear();
+                    dst.push_str(src);
+                }
+            }
+            (dst, src) => *dst = src.map(str::to_owned),
+        }
+        if self.search != search {
+            self.search.clear();
+            self.search.push_str(search);
+        }
+    }
+}
+
 pub struct UiMotion {
     pub last_secs: f64,
     pub tab_at: f64,
@@ -288,7 +346,7 @@ pub struct UiMotion {
     pub last_tab: ConsoleTab,
     pub last_modal_open: bool,
     pub last_quick_open: bool,
-    pub last_place: String,
+    pub last_place: UiPlace,
     pub last_selected: usize,
     pub tab_line_x: Option<f32>,
     pub tab_line_w: f32,
@@ -316,7 +374,7 @@ impl Default for UiMotion {
             last_tab: ConsoleTab::Games,
             last_modal_open: false,
             last_quick_open: false,
-            last_place: String::new(),
+            last_place: UiPlace::default(),
             last_selected: usize::MAX,
             tab_line_x: None,
             tab_line_w: 120.0,
@@ -342,12 +400,12 @@ impl UiMotion {
             100.0
         };
         self.last_secs = now_secs;
-        self.ease = 1.0 - (-dt_ms / 28.0).exp();
-        self.fast_ease = 1.0 - (-dt_ms / 22.0).exp();
+        self.ease = 1.0 - (-dt_ms / 24.0).exp();
+        self.fast_ease = 1.0 - (-dt_ms / 16.0).exp();
     }
 
     pub fn is_quick_animating(&self, now_secs: f64) -> bool {
-        self.focus_moving || now_secs < self.quick_opened_at + 0.24
+        self.focus_moving || now_secs < self.quick_opened_at + 0.18
     }
 
     pub fn clear_backdrops(&mut self) {

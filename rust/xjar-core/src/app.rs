@@ -16,7 +16,7 @@ use nightjar_core::hosts::pairing::{PairSecret, execute_pair_for_entry};
 use nightjar_core::hosts::{EndpointSlot, HostEntry};
 use nightjar_core::session::Interrupt;
 use nightjar_core::wol;
-use nightjar_desktop_config::config::{Favourite, Settings, Store, Upscaling, toggle_favourite};
+use nightjar_desktop_config::config::{Favourite, Settings, Store, toggle_favourite};
 use nightjar_policy::hosts::{DEFAULT_HTTP_PORT, HostReachState};
 use nightjar_policy::http::{App as HostApp, AppControl, ServerInfo};
 
@@ -24,9 +24,9 @@ use crate::egui_frame::FramePacker;
 use crate::ffi_types::{
     Platform, XJAR_NAV_BACK, XJAR_NAV_BACKSPACE, XJAR_NAV_CONFIRM, XJAR_NAV_DOWN, XJAR_NAV_LB,
     XJAR_NAV_LEFT, XJAR_NAV_MENU, XJAR_NAV_RB, XJAR_NAV_RIGHT, XJAR_NAV_UP, XJAR_NAV_VIEW,
-    XJAR_NAV_X, XJAR_NAV_Y, XJAR_SOUND_BACK, XJAR_SOUND_ERROR_SOFT, XJAR_SOUND_FOCUS_MOVE, XJAR_SOUND_LAUNCH_GAME, XJAR_SOUND_QUICK_MENU, XJAR_SOUND_SELECT,
-    XJAR_SOUND_TAB_SWITCH, XJAR_SOUND_TOGGLE, XJAR_UPSCALE_BILINEAR, XJAR_UPSCALE_FSR1,
-    XJAR_UPSCALE_SGSR1, XjarDisplayInfo, XjarFrame,
+    XJAR_NAV_X, XJAR_NAV_Y, XJAR_SOUND_BACK, XJAR_SOUND_ERROR_SOFT, XJAR_SOUND_FOCUS_MOVE,
+    XJAR_SOUND_LAUNCH_GAME, XJAR_SOUND_QUICK_MENU, XJAR_SOUND_SELECT, XJAR_SOUND_TAB_SWITCH,
+    XJAR_SOUND_TOGGLE, XjarDisplayInfo, XjarFrame,
 };
 use crate::mdns::{DiscoveredHost, MdnsBrowser};
 use crate::stream::{
@@ -42,6 +42,7 @@ use crate::ui::state::{
 use crate::ui::style::install_fonts;
 
 const MAX_COVER_TEXTURES: usize = 48;
+const MAX_COVERS_IN_FLIGHT: usize = 4;
 
 #[derive(Clone)]
 struct LaunchRecord {
@@ -77,6 +78,7 @@ enum WorkerEvent {
         app_id: i32,
         image: egui::ColorImage,
     },
+    CoverFailed,
     Stream(StreamEvent),
 }
 
@@ -104,6 +106,9 @@ pub struct XjarApp {
     overlay: ScreenOverlay,
     motion: UiMotion,
 
+    cached_games: Vec<GameItem>,
+    games_dirty: bool,
+
     osk_target: Option<OskTarget>,
     events_tx: Sender<WorkerEvent>,
     events_rx: Receiver<WorkerEvent>,
@@ -124,19 +129,23 @@ pub struct XjarApp {
     alt_tab: AltTabState,
     chord_hold_progress: f32,
 
-    // Rolling 1s stream metrics & VRR dirty tracking (mirrors XNOW Play).
+    // Rolling 1s stream metrics & VRR dirty/cache tracking (mirrors XNOW Play).
     metrics_at_secs: f64,
+    rtt_at_secs: f64,
+    cached_rtt_ms: i32,
     metrics_last_frames: u64,
     metrics_last_bytes: u64,
     shown_fps: i32,
     received_mbps_tenths: i32,
     drawn_overlay: Option<StreamOverlaySnapshot>,
+    last_overlay_viewport: (u32, u32, u32),
     last_stats_log_secs: f64,
 
     // Cover art LRU cache.
     covers: HashMap<(String, i32), TextureHandle>,
     cover_used: HashMap<(String, i32), u64>,
     cover_requested: HashSet<(String, i32)>,
+    covers_in_flight: usize,
     art_frame: u64,
     last_time: f64,
     tab_initialized: bool,
@@ -207,6 +216,8 @@ impl XjarApp {
             modal: Modal::None,
             overlay: ScreenOverlay::None,
             motion: UiMotion::default(),
+            cached_games: Vec::new(),
+            games_dirty: true,
             osk_target: None,
             events_tx,
             events_rx,
@@ -225,15 +236,19 @@ impl XjarApp {
             alt_tab: AltTabState::default(),
             chord_hold_progress: 0.0,
             metrics_at_secs: 0.0,
+            rtt_at_secs: 0.0,
+            cached_rtt_ms: -1,
             metrics_last_frames: 0,
             metrics_last_bytes: 0,
             shown_fps: -1,
             received_mbps_tenths: -1,
             drawn_overlay: None,
+            last_overlay_viewport: (0, 0, 0),
             last_stats_log_secs: 0.0,
             covers: HashMap::new(),
             cover_used: HashMap::new(),
             cover_requested: HashSet::new(),
+            covers_in_flight: 0,
             art_frame: 0,
             last_time: 0.0,
             tab_initialized: false,
@@ -561,6 +576,7 @@ impl XjarApp {
                                 self.active_pc_filter = Some(host_uuid);
                                 self.selected_game = 0;
                                 self.tab = ConsoleTab::Games;
+                                self.games_dirty = true;
                             }
                             "refresh" => self.fetch_apps_for_uuid(&host_uuid),
                             "pair" => self.begin_pair(&host_uuid, &h.name),
@@ -572,6 +588,7 @@ impl XjarApp {
                                     self.active_pc_filter = None;
                                 }
                                 self.sync_hosts_from_manager();
+                                self.games_dirty = true;
                             }
                             _ => {}
                         }
@@ -686,6 +703,7 @@ impl XjarApp {
                             self.hosts.get(focus - 1).map(|h| h.uuid.clone())
                         };
                         self.selected_game = 0;
+                        self.games_dirty = true;
                         self.modal = Modal::None;
                         self.play_ui_sound(XJAR_SOUND_SELECT);
                     }
@@ -702,6 +720,7 @@ impl XjarApp {
             self.tab = self.tab.step(-1);
             self.selected_game = 0;
             self.search_on_results = false;
+            self.games_dirty = true;
             self.play_ui_sound(XJAR_SOUND_TAB_SWITCH);
             return;
         }
@@ -710,6 +729,7 @@ impl XjarApp {
             self.tab = self.tab.step(1);
             self.selected_game = 0;
             self.search_on_results = false;
+            self.games_dirty = true;
             self.play_ui_sound(XJAR_SOUND_TAB_SWITCH);
             return;
         }
@@ -727,6 +747,7 @@ impl XjarApp {
         if nav_key == XJAR_NAV_MENU && !repeat && self.tab != ConsoleTab::Settings {
             self.close_osk();
             self.tab = ConsoleTab::Settings;
+            self.games_dirty = true;
             self.play_ui_sound(XJAR_SOUND_TAB_SWITCH);
             return;
         }
@@ -740,9 +761,8 @@ impl XjarApp {
     }
 
     fn handle_grid_nav(&mut self, nav_key: u32) {
-        let games = self.visible_games();
         let featured = self.tab == ConsoleTab::Games;
-        let count = games.len();
+        let count = self.visible_games().len();
         if count == 0 {
             match nav_key {
                 XJAR_NAV_CONFIRM => {
@@ -753,6 +773,7 @@ impl XjarApp {
                         self.tab = ConsoleTab::Pcs;
                     }
                     self.selected_game = 0;
+                    self.games_dirty = true;
                 }
                 XJAR_NAV_Y => {
                     self.refresh_all_online_hosts();
@@ -761,6 +782,7 @@ impl XjarApp {
                 XJAR_NAV_BACK => {
                     if self.tab == ConsoleTab::Favorites {
                         self.tab = ConsoleTab::Games;
+                        self.games_dirty = true;
                         self.play_ui_sound(XJAR_SOUND_BACK);
                     }
                 }
@@ -788,20 +810,27 @@ impl XjarApp {
                 self.play_ui_sound(XJAR_SOUND_FOCUS_MOVE);
             }
             XJAR_NAV_X => {
-                let g = &games[sel];
-                self.toggle_favorite(&g.host_uuid, g.app_id);
+                let (host_uuid, app_id) = {
+                    let g = &self.cached_games[sel];
+                    (g.host_uuid.clone(), g.app_id)
+                };
+                self.toggle_favorite(&host_uuid, app_id);
             }
             XJAR_NAV_Y => {
                 self.tab = ConsoleTab::Search;
                 self.search_on_results = false;
                 self.selected_game = 0;
+                self.games_dirty = true;
                 self.play_ui_sound(XJAR_SOUND_TAB_SWITCH);
             }
             XJAR_NAV_CONFIRM => {
-                let g = &games[sel];
+                let (host_uuid, app_id) = {
+                    let g = &self.cached_games[sel];
+                    (g.host_uuid.clone(), g.app_id)
+                };
                 self.modal = Modal::GameDetails {
-                    host_uuid: g.host_uuid.clone(),
-                    app_id: g.app_id,
+                    host_uuid,
+                    app_id,
                     focus: 0,
                 };
                 self.play_ui_sound(XJAR_SOUND_SELECT);
@@ -810,6 +839,7 @@ impl XjarApp {
                 if self.tab != ConsoleTab::Games {
                     self.tab = ConsoleTab::Games;
                     self.selected_game = 0;
+                    self.games_dirty = true;
                     self.play_ui_sound(XJAR_SOUND_BACK);
                 }
             }
@@ -818,8 +848,7 @@ impl XjarApp {
     }
 
     fn handle_search_nav(&mut self, nav_key: u32) {
-        let games = self.visible_games();
-        let count = games.len();
+        let count = self.visible_games().len();
         if !self.search_on_results {
             match nav_key {
                 XJAR_NAV_CONFIRM => {
@@ -835,15 +864,18 @@ impl XjarApp {
                 XJAR_NAV_X => {
                     self.search_text.clear();
                     self.selected_game = 0;
+                    self.games_dirty = true;
                     self.play_ui_sound(XJAR_SOUND_TOGGLE);
                 }
                 XJAR_NAV_BACKSPACE => {
                     self.search_text.pop();
                     self.selected_game = 0;
+                    self.games_dirty = true;
                 }
                 XJAR_NAV_BACK => {
                     self.close_osk();
                     self.tab = ConsoleTab::Games;
+                    self.games_dirty = true;
                     self.play_ui_sound(XJAR_SOUND_BACK);
                 }
                 _ => {}
@@ -884,14 +916,20 @@ impl XjarApp {
                 self.play_ui_sound(XJAR_SOUND_SELECT);
             }
             XJAR_NAV_X => {
-                let g = &games[sel];
-                self.toggle_favorite(&g.host_uuid, g.app_id);
+                let (host_uuid, app_id) = {
+                    let g = &self.cached_games[sel];
+                    (g.host_uuid.clone(), g.app_id)
+                };
+                self.toggle_favorite(&host_uuid, app_id);
             }
             XJAR_NAV_CONFIRM => {
-                let g = &games[sel];
+                let (host_uuid, app_id) = {
+                    let g = &self.cached_games[sel];
+                    (g.host_uuid.clone(), g.app_id)
+                };
                 self.modal = Modal::GameDetails {
-                    host_uuid: g.host_uuid.clone(),
-                    app_id: g.app_id,
+                    host_uuid,
+                    app_id,
                     focus: 0,
                 };
                 self.play_ui_sound(XJAR_SOUND_SELECT);
@@ -964,6 +1002,7 @@ impl XjarApp {
             XJAR_NAV_BACK => {
                 if self.hosts.iter().any(|h| h.paired) {
                     self.tab = ConsoleTab::Games;
+                    self.games_dirty = true;
                     self.play_ui_sound(XJAR_SOUND_BACK);
                 }
             }
@@ -992,6 +1031,7 @@ impl XjarApp {
             }
             XJAR_NAV_BACK => {
                 self.tab = ConsoleTab::Games;
+                self.games_dirty = true;
                 self.play_ui_sound(XJAR_SOUND_BACK);
             }
             _ => {}
@@ -1020,6 +1060,7 @@ impl XjarApp {
             Modal::None if self.tab == ConsoleTab::Search => {
                 self.search_text.push_str(text);
                 self.selected_game = 0;
+                self.games_dirty = true;
             }
             _ => {}
         }
@@ -1034,8 +1075,12 @@ impl XjarApp {
                 }
             }
             Some(OskTarget::Search) => {
-                self.search_text = full_text.to_owned();
-                self.selected_game = 0;
+                if self.search_text != full_text {
+                    self.search_text.clear();
+                    self.search_text.push_str(full_text);
+                    self.selected_game = 0;
+                    self.games_dirty = true;
+                }
             }
             None => {}
         }
@@ -1207,21 +1252,36 @@ impl XjarApp {
         let ppp = pixels_per_point.max(0.5);
         let logical_w = (screen_width.max(1) as f32) / ppp;
         let logical_h = (screen_height.max(1) as f32) / ppp;
+        let viewport = (screen_width, screen_height, (ppp * 100.0).round() as u32);
 
         let streaming = self.is_streaming();
         if streaming {
             self.update_stream_metrics(now_secs);
             self.log_stream_stats_if_due(now_secs);
 
-            let ov = self.current_stream_overlay();
-            if !ov.any_visible() {
+            let any_visible = self.settings.overlay
+                || self.quick_menu_open
+                || self.alt_tab.active
+                || (self.chord_hold_progress > 0.05 && !self.quick_menu_open);
+            if !any_visible {
                 self.drawn_overlay = None;
+                self.last_overlay_viewport = (0, 0, 0);
+                self.packer.clear();
                 *out = self.base_frame_meta(Duration::from_millis(16), false);
                 return;
             }
 
+            let ov = self.current_stream_overlay(now_secs);
             let dirty = self.drawn_overlay.as_ref() != Some(&ov)
-                || (ov.quick_menu_open && self.motion.is_quick_animating(now_secs));
+                || (ov.quick_menu_open && self.motion.is_quick_animating(now_secs))
+                || viewport != self.last_overlay_viewport;
+
+            if !dirty {
+                *out = self.base_frame_meta(Duration::from_millis(16), false);
+                if self.packer.rebind_cached(out) {
+                    return;
+                }
+            }
 
             let mut raw = egui::RawInput {
                 screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(logical_w, logical_h))),
@@ -1246,13 +1306,14 @@ impl XjarApp {
             });
 
             self.drawn_overlay = Some(ov);
+            self.last_overlay_viewport = viewport;
             let delay = full_output
                 .viewport_output
                 .get(&ViewportId::ROOT)
                 .map(|v| v.repaint_delay)
                 .unwrap_or(Duration::from_millis(16));
             let primitives = self.egui.tessellate(full_output.shapes, ppp);
-            *out = self.base_frame_meta(delay, dirty);
+            *out = self.base_frame_meta(delay, true);
             self.packer
                 .pack(&mut full_output.textures_delta, &primitives, ppp, out);
             return;
@@ -1260,24 +1321,25 @@ impl XjarApp {
 
         // Non-streaming TV shell.
         self.drawn_overlay = None;
+        self.last_overlay_viewport = (0, 0, 0);
         self.art_frame += 1;
-        let games = self.visible_games();
+        self.ensure_games_cache();
         let (games_loading, games_error) = self.games_loading_and_error();
-        let max_sel = games.len().saturating_sub(1);
+        let max_sel = self.cached_games.len().saturating_sub(1);
         if self.selected_game > max_sel {
             self.selected_game = max_sel;
         }
         if self.selected_pc > self.hosts.len() {
             self.selected_pc = self.hosts.len();
         }
-        for g in &games {
-            let key = (g.host_uuid.clone(), g.app_id);
-            if self.covers.contains_key(&key) {
+        for g in &self.cached_games {
+            if g.cover.is_some() {
+                let key = (g.host_uuid.clone(), g.app_id);
                 self.cover_used.insert(key, self.art_frame);
             }
         }
         self.evict_covers();
-        self.request_missing_covers(&games);
+        self.request_missing_covers();
 
         let mut raw = egui::RawInput {
             screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(logical_w, logical_h))),
@@ -1299,7 +1361,7 @@ impl XjarApp {
             tab: self.tab,
             hosts: &self.hosts,
             active_pc_filter: self.active_pc_filter.as_deref(),
-            games: &games,
+            games: &self.cached_games,
             games_loading,
             games_error: games_error.as_deref(),
             selected_game: self.selected_game,
@@ -1334,23 +1396,29 @@ impl XjarApp {
             .pack(&mut full_output.textures_delta, &primitives, ppp, out);
     }
 
-    fn current_stream_overlay(&self) -> StreamOverlaySnapshot {
+    fn current_stream_overlay(&mut self, now_secs: f64) -> StreamOverlaySnapshot {
         let sync = DisplaySync::from_settings(&self.settings, &self.display);
         let hold_step = if self.chord_hold_progress > 0.05 && !self.quick_menu_open {
             (self.chord_hold_progress.clamp(0.0, 1.0) * 60.0).round() as i32
         } else {
             0
         };
-        let (width, height, fps, bitrate_kbps, codec, hdr_active, tearing_active, rtt_ms, render_us) =
+        let refresh_rtt = self.rtt_at_secs <= 0.0
+            || now_secs < self.rtt_at_secs
+            || now_secs - self.rtt_at_secs >= 0.25;
+        let (width, height, fps, bitrate_kbps, codec, hdr_active, tearing_active, render_us) =
             self.running
                 .lock()
                 .ok()
                 .and_then(|g| {
                     g.as_ref().map(|s| {
-                        let st = s.session.stats();
-                        let rtt = st
-                            .rtt
-                            .map_or(-1, |(r, _)| (r.as_secs_f32() * 1000.0).round() as i32);
+                        if refresh_rtt {
+                            let st = s.session.stats();
+                            self.cached_rtt_ms = st
+                                .rtt
+                                .map_or(-1, |(r, _)| (r.as_secs_f32() * 1000.0).round() as i32);
+                            self.rtt_at_secs = now_secs;
+                        }
                         (
                             s.width,
                             s.height,
@@ -1359,12 +1427,11 @@ impl XjarApp {
                             codec_name(s.codec.load(Ordering::Relaxed)),
                             s.hdr_active.load(Ordering::Relaxed),
                             s.tearing_active.load(Ordering::Relaxed),
-                            rtt,
                             s.render_us.load(Ordering::Relaxed),
                         )
                     })
                 })
-                .unwrap_or((0, 0, 0, 0, "Video", false, false, -1, 0));
+                .unwrap_or((0, 0, 0, 0, "Video", false, false, 0));
 
         let qm = self.quick_menu_open;
         let render_tenths_ms = if qm && render_us > 0 {
@@ -1386,7 +1453,7 @@ impl XjarApp {
             sync: if qm { sync } else { DisplaySync::Vsync },
             stats_shown: self.settings.overlay,
             shown_fps: self.shown_fps,
-            rtt_ms,
+            rtt_ms: self.cached_rtt_ms,
             render_tenths_ms,
             received_mbps_tenths: self.received_mbps_tenths,
             quick_menu_open: qm,
@@ -1473,11 +1540,6 @@ impl XjarApp {
         let fast_refresh = streaming && sync.fast_refresh_requested(&self.display);
         let interactive_overlay = streaming
             && (self.quick_menu_open || self.alt_tab.active || self.chord_hold_progress > 0.0);
-        let upscaler = match self.settings.upscaling {
-            Upscaling::Fsr1 => XJAR_UPSCALE_FSR1,
-            Upscaling::Sgsr1 => XJAR_UPSCALE_SGSR1,
-            _ => XJAR_UPSCALE_BILINEAR,
-        };
         let repaint_ms = if repaint_delay > Duration::from_secs(1) {
             1000
         } else {
@@ -1498,14 +1560,16 @@ impl XjarApp {
             overlay_dirty,
             deadzone_pct: self.settings.deadzone.clamp(0, 30),
             vibration_enabled: !self.settings.disable_rumble,
-            upscaler,
-            upscale_sharpness: (self.settings.upscale_sharpness as f32) / 100.0,
             repaint_after_ms: repaint_ms,
             ..Default::default()
         }
     }
 
-    fn visible_games(&self) -> Vec<GameItem> {
+    fn ensure_games_cache(&mut self) {
+        if !self.games_dirty {
+            return;
+        }
+        self.games_dirty = false;
         let query = self.search_text.trim().to_ascii_lowercase();
         let mut items = Vec::new();
         for host in &self.hosts {
@@ -1552,7 +1616,12 @@ impl XjarApp {
                 .cmp(&a.running)
                 .then_with(|| a.title.to_ascii_lowercase().cmp(&b.title.to_ascii_lowercase()))
         });
-        items
+        self.cached_games = items;
+    }
+
+    fn visible_games(&mut self) -> &[GameItem] {
+        self.ensure_games_cache();
+        &self.cached_games
     }
 
     fn games_loading_and_error(&self) -> (bool, Option<String>) {
@@ -1600,6 +1669,7 @@ impl XjarApp {
             title,
         };
         toggle_favourite(&mut self.favourites, fav);
+        self.games_dirty = true;
         if let Some(store) = &self.store {
             let _ = store.save_favourites(&self.favourites);
         }
@@ -1710,6 +1780,7 @@ impl XjarApp {
                                 host.apps = HostAppsState::Failed(msg);
                             }
                         }
+                        self.games_dirty = true;
                     }
                 }
                 WorkerEvent::Cover {
@@ -1717,6 +1788,7 @@ impl XjarApp {
                     app_id,
                     image,
                 } => {
+                    self.covers_in_flight = self.covers_in_flight.saturating_sub(1);
                     let tex = self.egui.load_texture(
                         format!("cover-{uuid}-{app_id}"),
                         image,
@@ -1725,6 +1797,10 @@ impl XjarApp {
                     let key = (uuid, app_id);
                     self.cover_used.insert(key.clone(), self.art_frame);
                     self.covers.insert(key, tex);
+                    self.games_dirty = true;
+                }
+                WorkerEvent::CoverFailed => {
+                    self.covers_in_flight = self.covers_in_flight.saturating_sub(1);
                 }
                 WorkerEvent::Stream(sev) => match sev {
                     StreamEvent::Stage(stage) => {
@@ -1737,7 +1813,6 @@ impl XjarApp {
                         self.overlay = ScreenOverlay::None;
                         self.modal = Modal::None;
                         self.close_osk();
-                        self.drop_all_covers();
                         self.manager.set_polling_paused(true);
 
                         self.active_stream_name = running.app_name.clone();
@@ -1751,11 +1826,14 @@ impl XjarApp {
                         self.alt_tab.active = false;
                         self.chord_hold_progress = 0.0;
                         self.metrics_at_secs = self.last_time;
+                        self.rtt_at_secs = 0.0;
+                        self.cached_rtt_ms = -1;
                         self.metrics_last_frames = 0;
                         self.metrics_last_bytes = 0;
                         self.shown_fps = -1;
                         self.received_mbps_tenths = -1;
                         self.drawn_overlay = None;
+                        self.last_overlay_viewport = (0, 0, 0);
                         self.last_stats_log_secs = self.last_time;
                         self.update_input_flags();
                         self.play_ui_sound(XJAR_SOUND_LAUNCH_GAME);
@@ -1914,6 +1992,7 @@ impl XjarApp {
     fn fetch_apps_for_uuid(&mut self, uuid: &str) {
         if let Some(host) = self.hosts.iter_mut().find(|h| h.uuid == uuid) {
             host.apps = HostAppsState::Loading;
+            self.games_dirty = true;
         }
         let manager = Arc::clone(&self.manager);
         let tx = self.events_tx.clone();
@@ -1948,47 +2027,61 @@ impl XjarApp {
             });
     }
 
-    fn request_missing_covers(&mut self, games: &[GameItem]) {
-        let mut to_fetch = Vec::new();
-        for g in games.iter().take(28) {
+    fn request_missing_covers(&mut self) {
+        if self.covers_in_flight >= MAX_COVERS_IN_FLIGHT || self.cached_games.is_empty() {
+            return;
+        }
+        let budget = MAX_COVERS_IN_FLIGHT - self.covers_in_flight;
+        let start = self.selected_game.saturating_sub(7);
+        let end = (self.selected_game + 21).min(self.cached_games.len());
+        let mut to_fetch = Vec::with_capacity(budget);
+        for g in &self.cached_games[start..end] {
+            if to_fetch.len() >= budget {
+                break;
+            }
+            if g.cover.is_some() {
+                continue;
+            }
             let key = (g.host_uuid.clone(), g.app_id);
             if !self.cover_requested.contains(&key) && !self.covers.contains_key(&key) {
                 self.cover_requested.insert(key.clone());
                 to_fetch.push(key);
-                if to_fetch.len() >= 4 {
-                    break;
-                }
             }
         }
         for (uuid, app_id) in to_fetch {
+            self.covers_in_flight += 1;
             let manager = Arc::clone(&self.manager);
             let tx = self.events_tx.clone();
             let _ = std::thread::Builder::new()
                 .name("xjar-cover".into())
                 .spawn(move || {
-                    let Some(snap) = manager.get_snapshot(&uuid) else {
-                        return;
-                    };
-                    let ep = snap.request_endpoint();
-                    let Ok(client) = manager.pool().borrow(
-                        &ep.address,
-                        ep.port,
-                        snap.request_https_port(),
-                        snap.entry.server_certificate_der().as_deref(),
-                    ) else {
-                        return;
-                    };
-                    if let Ok(bytes) = client.box_art(app_id)
-                        && let Ok(img) = image::load_from_memory(&bytes)
-                    {
-                        let thumb = img.thumbnail(360, 480).to_rgba8();
+                    let loaded = (|| -> Option<egui::ColorImage> {
+                        let snap = manager.get_snapshot(&uuid)?;
+                        let ep = snap.request_endpoint();
+                        let client = manager
+                            .pool()
+                            .borrow(
+                                &ep.address,
+                                ep.port,
+                                snap.request_https_port(),
+                                snap.entry.server_certificate_der().as_deref(),
+                            )
+                            .ok()?;
+                        let bytes = client.box_art(app_id).ok()?;
+                        let img = image::load_from_memory(&bytes).ok()?;
+                        let thumb = img
+                            .resize(320, 440, image::imageops::FilterType::Triangle)
+                            .to_rgba8();
                         let size = [thumb.width() as usize, thumb.height() as usize];
-                        let color = egui::ColorImage::from_rgba_unmultiplied(size, thumb.as_raw());
-                        let _ = tx.send(WorkerEvent::Cover {
-                            uuid,
-                            app_id,
-                            image: color,
-                        });
+                        Some(egui::ColorImage::from_rgba_unmultiplied(size, thumb.as_raw()))
+                    })();
+                    match loaded {
+                        Some(image) => {
+                            let _ = tx.send(WorkerEvent::Cover { uuid, app_id, image });
+                        }
+                        None => {
+                            let _ = tx.send(WorkerEvent::CoverFailed);
+                        }
                     }
                 });
         }
@@ -2142,6 +2235,8 @@ impl XjarApp {
         self.quit_confirm = false;
         self.chord_hold_progress = 0.0;
         self.drawn_overlay = None;
+        self.last_overlay_viewport = (0, 0, 0);
+        self.packer.clear();
         self.update_input_flags();
         if let Ok(mut guard) = self.running.lock()
             && let Some(stream) = guard.take()
@@ -2221,6 +2316,7 @@ impl XjarApp {
             }
         }
         self.hosts.retain(|h| seen.contains(&h.uuid));
+        self.games_dirty = true;
         if !self.tab_initialized && !self.hosts.is_empty() {
             self.tab_initialized = true;
             if self.hosts.iter().any(|h| h.paired) {
@@ -2249,6 +2345,7 @@ impl XjarApp {
             }
             self.covers.remove(&key);
             self.cover_used.remove(&key);
+            self.games_dirty = true;
         }
     }
 
@@ -2256,6 +2353,8 @@ impl XjarApp {
         self.covers.clear();
         self.cover_used.clear();
         self.cover_requested.clear();
+        self.covers_in_flight = 0;
+        self.games_dirty = true;
         self.motion.clear_backdrops();
     }
 
@@ -2422,16 +2521,19 @@ mod tests {
         app.selected_game = 1;
         app.push_nav_key(XJAR_NAV_X, true, false);
         app.tab = ConsoleTab::Favorites;
+        app.games_dirty = true;
         assert_eq!(app.visible_games().len(), 1);
         assert_eq!(app.visible_games()[0].title, "Zelda");
 
         // Search filters instantaneously.
         app.tab = ConsoleTab::Search;
-        app.set_osk_text("zel");
+        app.games_dirty = true;
         app.osk_target = Some(OskTarget::Search);
         app.set_osk_text("zel");
         assert_eq!(app.visible_games().len(), 1);
         assert_eq!(app.visible_games()[0].title, "Zelda");
+
+        assert_eq!(SettingId::ALL.len(), 11);
 
         drop(app);
         let _ = std::fs::remove_dir_all(&dir);
@@ -2462,14 +2564,18 @@ mod tests {
         assert!(!frame.overlay_dirty);
         assert_eq!(frame.mesh_count, 0);
 
-        // Turn on stats overlay: first frame dirty, second frame with identical stats NOT dirty (preserves VRR!).
+        // Turn on stats overlay: first frame dirty, second frame with identical stats rebinds cached mesh with overlay_dirty=false.
         app.settings.overlay = true;
         app.tick(1920, 1080, 1.0, 1.1, &mut frame);
         assert!(frame.overlay_dirty);
         assert!(frame.mesh_count > 0);
-        assert_eq!(app.current_stream_overlay().render_tenths_ms, -1);
+        let first_meshes = frame.meshes;
+        assert_eq!(app.current_stream_overlay(1.1).render_tenths_ms, -1);
         app.tick(1920, 1080, 1.0, 1.15, &mut frame);
         assert!(!frame.overlay_dirty, "unchanged stats pill must not force VRR redraw");
+        assert!(frame.mesh_count > 0);
+        assert_eq!(frame.meshes, first_meshes, "unchanged stats pill should rebind cached mesh pointers");
+        assert_eq!(frame.textures_set_count, 0);
 
         // Switch Display sync live to VSync at 120 Hz -> VRR (fastest).
         // With Quick Menu closed, DisplaySync changes do not dirty the stats pill.
@@ -2494,6 +2600,13 @@ mod tests {
         DisplaySync::Vsync.apply_to(&mut app.settings);
         app.tick(1920, 1080, 1.0, 2.1, &mut frame);
         assert!(frame.overlay_dirty);
+
+        // Turning all overlays off clears cached meshes via zero-work streaming fast path.
+        app.quick_menu_open = false;
+        app.settings.overlay = false;
+        app.tick(1920, 1080, 1.0, 2.2, &mut frame);
+        assert!(!frame.overlay_dirty);
+        assert_eq!(frame.mesh_count, 0);
 
         app.streaming_flag.store(false, Ordering::Release);
         drop(app);

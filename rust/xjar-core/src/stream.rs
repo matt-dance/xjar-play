@@ -10,19 +10,17 @@ use nightjar_core::control::ControlEvent;
 use nightjar_core::http::{HostClient, LaunchRequest, asks_to_confirm_replace};
 use nightjar_core::sdp::{
     AudioConfiguration, CAPABILITY_DIRECT_SUBMIT, CAPABILITY_REFERENCE_FRAME_INVALIDATION_AV1,
-    CAPABILITY_REFERENCE_FRAME_INVALIDATION_HEVC, COLOR_RANGE_FULL, COLOR_RANGE_LIMITED,
-    COLORSPACE_REC_709, COLORSPACE_REC_2020, ENCFLG_ALL, SCM_H264, StreamConfig,
-    VIDEO_FORMAT_AV1_MAIN8, VIDEO_FORMAT_AV1_MAIN10, VIDEO_FORMAT_H264, VIDEO_FORMAT_H265,
-    VIDEO_FORMAT_H265_MAIN10, VIDEO_FORMAT_MASK_AV1, VIDEO_FORMAT_MASK_H265,
-    VIDEO_FORMAT_MASK_10BIT,
+    CAPABILITY_REFERENCE_FRAME_INVALIDATION_HEVC, COLOR_RANGE_LIMITED, COLORSPACE_REC_709,
+    COLORSPACE_REC_2020, ENCFLG_ALL, SCM_H264, StreamConfig, VIDEO_FORMAT_AV1_MAIN8,
+    VIDEO_FORMAT_AV1_MAIN10, VIDEO_FORMAT_H264, VIDEO_FORMAT_H265, VIDEO_FORMAT_H265_MAIN10,
+    VIDEO_FORMAT_MASK_AV1, VIDEO_FORMAT_MASK_H265, VIDEO_FORMAT_MASK_10BIT,
 };
 use nightjar_core::session::{
     AudioRenderer, AudioSetup, DecodeStatus, HostInfo, InputHandle, Interrupt, Listener, Location,
     Session, SessionConfig, Stage, VideoDecoder, VideoSetup,
 };
 use nightjar_core::video::{Frame, FrameType};
-use nightjar_desktop_config::config::{AudioChannels, CodecPreference, Settings};
-use nightjar_desktop_config::stream_types::{Display, start_bitrate, stream_mode};
+use nightjar_desktop_config::config::{AudioChannels, Settings};
 use nightjar_policy::http::ServerInfo;
 use ring::rand::{SecureRandom, SystemRandom};
 
@@ -40,9 +38,15 @@ pub enum DisplaySync {
 
 impl DisplaySync {
     pub fn from_settings(settings: &Settings, display: &XjarDisplayInfo) -> Self {
-        if settings.vrr && display.supports_vrr {
-            Self::Vrr
-        } else if !settings.vrr && !settings.vsync && display.supports_120hz {
+        if settings.vrr {
+            if display.supports_vrr {
+                Self::Vrr
+            } else if display.supports_120hz {
+                Self::Vsync120
+            } else {
+                Self::Vsync
+            }
+        } else if !settings.vsync && display.supports_120hz {
             Self::Vsync120
         } else {
             Self::Vsync
@@ -394,41 +398,17 @@ impl Listener for XboxListener {
     }
 }
 
+/// Always auto-negotiates the best hardware codecs supported by Xbox and host PC.
 pub fn pick_video_formats(settings: &Settings, display: &XjarDisplayInfo) -> u32 {
     let want_hdr = settings.hdr && display.supports_hdr;
-    let av1_ok = display.supports_av1;
-    let mut formats = VIDEO_FORMAT_H264;
-    match settings.codec {
-        CodecPreference::H264 => {}
-        CodecPreference::Hevc => {
-            formats |= VIDEO_FORMAT_H265;
-            if want_hdr || settings.sdr_10bit {
-                formats |= VIDEO_FORMAT_H265_MAIN10;
-            }
-        }
-        CodecPreference::Av1 => {
-            formats |= VIDEO_FORMAT_H265;
-            if want_hdr || settings.sdr_10bit {
-                formats |= VIDEO_FORMAT_H265_MAIN10;
-            }
-            if av1_ok {
-                formats |= VIDEO_FORMAT_AV1_MAIN8;
-                if want_hdr || settings.sdr_10bit {
-                    formats |= VIDEO_FORMAT_AV1_MAIN10;
-                }
-            }
-        }
-        CodecPreference::Auto | CodecPreference::PyroWave | CodecPreference::PyroWave444 => {
-            formats |= VIDEO_FORMAT_H265;
-            if want_hdr || settings.sdr_10bit {
-                formats |= VIDEO_FORMAT_H265_MAIN10;
-            }
-            if av1_ok {
-                formats |= VIDEO_FORMAT_AV1_MAIN8;
-                if want_hdr || settings.sdr_10bit {
-                    formats |= VIDEO_FORMAT_AV1_MAIN10;
-                }
-            }
+    let mut formats = VIDEO_FORMAT_H264 | VIDEO_FORMAT_H265;
+    if want_hdr {
+        formats |= VIDEO_FORMAT_H265_MAIN10;
+    }
+    if display.supports_av1 {
+        formats |= VIDEO_FORMAT_AV1_MAIN8;
+        if want_hdr {
+            formats |= VIDEO_FORMAT_AV1_MAIN10;
         }
     }
     formats
@@ -442,19 +422,44 @@ pub fn pick_audio_config(audio: AudioChannels) -> AudioConfiguration {
     }
 }
 
-/// Computes even-aligned `(width, height, fps, bitrate_kbps)` using Nightjar's stream mode math.
+/// Home-LAN auto bitrate table tuned for crisp low-latency hardware encode/decode.
+pub fn lan_auto_bitrate_kbps(_width: u32, height: u32, fps: u32) -> u32 {
+    let high_fps = fps > 60;
+    if height >= 2160 {
+        if high_fps { 120_000 } else { 80_000 }
+    } else if height >= 1440 {
+        if high_fps { 80_000 } else { 50_000 }
+    } else if height >= 1080 {
+        if high_fps { 50_000 } else { 30_000 }
+    } else if high_fps {
+        25_000
+    } else {
+        15_000
+    }
+}
+
+/// Computes even-aligned `(width, height, fps, bitrate_kbps)` cleanly without hidden Nightjar knobs.
 pub fn resolve_stream_params(settings: &Settings, display: &XjarDisplayInfo) -> (u32, u32, u32, u32) {
-    let ui_display = Display {
-        width: display.width.max(1280),
-        height: display.height.max(720),
-        refresh_hz: display.refresh_hz.max(60) as f32,
-        refresh_reported: display.refresh_hz > 0,
+    let (raw_w, raw_h) = if settings.width > 0 && settings.height > 0 {
+        (settings.width, settings.height)
+    } else {
+        (
+            if display.width > 0 { display.width } else { 1920 },
+            if display.height > 0 { display.height } else { 1080 },
+        )
     };
-    let (raw_w, raw_h, raw_fps, _) = stream_mode(settings, ui_display);
     let width = (raw_w.clamp(640, 3840) + 1) & !1;
     let height = (raw_h.clamp(360, 2160) + 1) & !1;
-    let fps = raw_fps.clamp(30, 120);
-    let bitrate_kbps = start_bitrate(settings, width, height, fps, false, 0).max(2_000);
+    let fps = if settings.fps == 0 {
+        if display.refresh_hz >= 100 { 120 } else { 60 }
+    } else {
+        settings.fps.clamp(30, 120)
+    };
+    let bitrate_kbps = if settings.bitrate_kbps == 0 {
+        lan_auto_bitrate_kbps(width, height, fps)
+    } else {
+        settings.bitrate_kbps.clamp(10_000, 150_000)
+    };
     (width, height, fps, bitrate_kbps)
 }
 
@@ -518,17 +523,13 @@ pub fn spawn_launch(
                 fps,
                 client_refresh_rate_x100: fps * 100,
                 vrr,
-                play_local_audio: args.settings.play_audio_on_host,
+                play_local_audio: false,
                 hdr,
-                ten_bit_sdr: !hdr && args.settings.sdr_10bit,
+                ten_bit_sdr: false,
                 audio: audio_cfg,
                 ri_key,
                 ri_key_id,
                 gamepad_mask: 0x0F,
-                virtual_display: args.settings.virtual_display,
-                virtual_display_scale: args.settings.virtual_display_scale,
-                virtual_display_dpi: args.settings.virtual_display_dpi,
-                host_display: args.settings.host_display.into(),
                 rate_change: true,
                 confirm_replace: args.confirm_replace,
                 ..LaunchRequest::default()
@@ -615,13 +616,8 @@ pub fn spawn_launch(
             } else {
                 COLORSPACE_REC_709
             };
-            stream_cfg.color_range = if args.settings.full_range {
-                COLOR_RANGE_FULL
-            } else {
-                COLOR_RANGE_LIMITED
-            };
+            stream_cfg.color_range = COLOR_RANGE_LIMITED;
             stream_cfg.encryption_flags = encryption_flags;
-            stream_cfg.video_fec = args.settings.error_correction.into();
             // Do NOT set CAPABILITY_DIRECT_SUBMIT on video: run D3D11VA decode on its own thread
             // so GPU/driver locks never stall the UDP receive thread.
             stream_cfg.video_capabilities = CAPABILITY_REFERENCE_FRAME_INVALIDATION_HEVC
@@ -649,12 +645,12 @@ pub fn spawn_launch(
             let session_cfg = SessionConfig {
                 stream: stream_cfg,
                 location: Location::Auto,
-                network_grace: Duration::from_millis(u64::from(args.settings.network_grace_ms)),
+                network_grace: Duration::from_secs(5),
                 unbatched_input: true,
                 network_priority: true,
                 receive_decode_priority: true,
                 receive_coalescing: true,
-                decode_queue_bound: 2,
+                decode_queue_bound: 1,
                 ..SessionConfig::default()
             };
 
@@ -727,7 +723,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn resolve_stream_params_uses_automatic_bitrate_not_2mbps() {
+    fn resolve_stream_params_uses_lan_auto_bitrates() {
         let settings = Settings::default();
         assert_eq!(settings.bitrate_kbps, 0);
 
@@ -739,7 +735,7 @@ mod tests {
         };
         assert_eq!(
             resolve_stream_params(&settings, &fhd60),
-            (1920, 1080, 60, 20_000)
+            (1920, 1080, 60, 30_000)
         );
 
         let uhd60 = XjarDisplayInfo {
@@ -754,32 +750,56 @@ mod tests {
         );
 
         let mut custom = Settings::default();
-        custom.bitrate_kbps = 35_000;
+        custom.bitrate_kbps = 60_000;
         assert_eq!(
             resolve_stream_params(&custom, &fhd60),
-            (1920, 1080, 60, 35_000)
+            (1920, 1080, 60, 60_000)
         );
+
+        assert_eq!(lan_auto_bitrate_kbps(1280, 720, 60), 15_000);
+        assert_eq!(lan_auto_bitrate_kbps(1280, 720, 120), 25_000);
+        assert_eq!(lan_auto_bitrate_kbps(1920, 1080, 120), 50_000);
+        assert_eq!(lan_auto_bitrate_kbps(2560, 1440, 60), 50_000);
+        assert_eq!(lan_auto_bitrate_kbps(2560, 1440, 120), 80_000);
+        assert_eq!(lan_auto_bitrate_kbps(3840, 2160, 120), 120_000);
     }
 
     #[test]
-    fn resolve_stream_params_handles_120hz_and_hdr_video_formats() {
+    fn resolve_stream_params_handles_120hz_hdr_and_display_sync_fallback() {
         let mut settings = Settings::default();
-        settings.fps = 120;
         let uhd120 = XjarDisplayInfo {
             width: 3840,
             height: 2160,
             refresh_hz: 120,
             supports_hdr: true,
             supports_av1: true,
+            supports_120hz: true,
+            supports_vrr: false,
             ..Default::default()
         };
-        let (w, h, fps, bitrate_kbps) = resolve_stream_params(&settings, &uhd120);
-        assert_eq!((w, h, fps), (3840, 2160, 120));
-        assert!(bitrate_kbps >= 80_000);
+        assert_eq!(
+            resolve_stream_params(&settings, &uhd120),
+            (3840, 2160, 120, 120_000)
+        );
+        // When default vrr=true and TV supports 120 Hz without VRR, automatically select Vsync120.
+        assert_eq!(DisplaySync::from_settings(&settings, &uhd120), DisplaySync::Vsync120);
+
+        let tv60 = XjarDisplayInfo {
+            width: 1920,
+            height: 1080,
+            refresh_hz: 60,
+            ..Default::default()
+        };
+        assert_eq!(DisplaySync::from_settings(&settings, &tv60), DisplaySync::Vsync);
+
+        DisplaySync::Vsync.apply_to(&mut settings);
+        assert_eq!(DisplaySync::from_settings(&settings, &uhd120), DisplaySync::Vsync);
 
         settings.hdr = true;
         let formats = pick_video_formats(&settings, &uhd120);
+        assert_ne!(formats & VIDEO_FORMAT_H265, 0);
         assert_ne!(formats & VIDEO_FORMAT_H265_MAIN10, 0);
+        assert_ne!(formats & VIDEO_FORMAT_AV1_MAIN8, 0);
         assert_ne!(formats & VIDEO_FORMAT_AV1_MAIN10, 0);
     }
 }

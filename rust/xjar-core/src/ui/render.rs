@@ -6,7 +6,8 @@ use nightjar_desktop_config::config::Settings;
 
 use super::grid;
 use super::settings::{
-    SettingId, console_name, hdmi_output_text, picture_summary, setting_help, setting_value,
+    SettingId, console_name, display_features_text, hdmi_output_text, picture_summary,
+    setting_help, setting_value,
 };
 use super::state::{
     ConsoleTab, GameItem, HostAppsState, HostView, Modal, QuickMenuRow, ScreenOverlay,
@@ -107,16 +108,21 @@ pub fn draw_shell(p: &Painter, snap: &UiSnapshot<'_>, motion: &mut UiMotion) {
         motion.last_selected = usize::MAX;
     }
 
-    let place = format!(
-        "{}-{}-{}-{}-{}",
-        snap.tab as usize,
-        if snap.tab == ConsoleTab::Search && !snap.search_on_results { "k" } else { "" },
-        if snap.games_loading { "l" } else { "" },
-        snap.active_pc_filter.unwrap_or("*"),
-        snap.search_text
-    );
-    if place != motion.last_place {
-        motion.last_place = place;
+    let search_bar = snap.tab == ConsoleTab::Search && !snap.search_on_results;
+    if !motion.last_place.matches(
+        snap.tab,
+        search_bar,
+        snap.games_loading,
+        snap.active_pc_filter,
+        snap.search_text,
+    ) {
+        motion.last_place.update(
+            snap.tab,
+            search_bar,
+            snap.games_loading,
+            snap.active_pc_filter,
+            snap.search_text,
+        );
         motion.focus_rect = None;
         motion.scroll_y = -1.0;
         motion.last_selected = usize::MAX;
@@ -213,7 +219,7 @@ fn draw_backdrop(p: &Painter, snap: &UiSnapshot<'_>, motion: &mut UiMotion) {
         }
     }
 
-    let t = eased(snap.now_secs, motion.backdrop_at, 0.30);
+    let t = eased(snap.now_secs, motion.backdrop_at, 0.22);
     if t >= 1.0 {
         motion.backdrop_prev = None;
     }
@@ -482,7 +488,7 @@ fn draw_catalog(p: &Painter, snap: &UiSnapshot<'_>, motion: &mut UiMotion) {
         draw_notice(
             p,
             "No gaming PCs yet",
-            "Add your Sunshine, Apollo, or Rubylight PC to start streaming to Xbox.",
+            "Add your gaming PC to start streaming to Xbox.",
             &[Hint { glyphs: &[Glyph::A], label: "Open PCs" }],
             400.0,
         );
@@ -498,7 +504,7 @@ fn draw_catalog(p: &Painter, snap: &UiSnapshot<'_>, motion: &mut UiMotion) {
         draw_notice(
             p,
             "Your PC is offline",
-            "Wake your PC from the PCs tab or make sure Sunshine / Apollo / Rubylight is running.",
+            "Wake your PC from the PCs tab or make sure Sunshine or Apollo is running.",
             &[Hint { glyphs: &[Glyph::A], label: "Open PCs" }],
             400.0,
         );
@@ -819,7 +825,7 @@ fn draw_pcs(p: &Painter, snap: &UiSnapshot<'_>, motion: &mut UiMotion) {
     );
     text_single(
         p,
-        "Sunshine, Apollo, and Rubylight hosts discovered on your network appear automatically.",
+        "Gaming PCs on your network appear automatically.",
         Rect::from_min_size(pos2(CONTENT_X, 204.0), vec2(1200.0, 34.0)),
         font_body(),
         MUTED,
@@ -931,20 +937,20 @@ fn draw_settings(p: &Painter, snap: &UiSnapshot<'_>, motion: &mut UiMotion) {
     fill(p, TRAY, PANEL_RADIUS, alpha(PANEL, 0.92));
     stroke(p, TRAY, PANEL_RADIUS, 1.5, ink_alpha(0.10));
 
-    let row_h = 46.0;
+    let row_h = 54.0;
     let list_w = 1072.0;
-    let mut ys = [0.0f32; 14];
-    let mut y = 132.0;
+    let mut ys = [0.0f32; SettingId::ALL.len()];
+    let mut y = 148.0;
     for (i, id) in SettingId::ALL.iter().enumerate() {
         if id.heading().is_some() {
-            y += 38.0;
+            y += if i == 0 { 42.0 } else { 52.0 };
         }
         ys[i] = y;
         y += row_h;
     }
 
     let sel = snap.setting_row.min(SettingId::ALL.len() - 1);
-    let target = Rect::from_min_size(pos2(CONTENT_X, ys[sel]), vec2(list_w, row_h - 4.0));
+    let target = Rect::from_min_size(pos2(CONTENT_X, ys[sel]), vec2(list_w, row_h - 6.0));
     let (rf, _) = lerp_rect(&mut motion.focus_rect, target, motion.fast_ease);
     fill(p, rf, TILE_RADIUS, ink_alpha(0.11));
     focus_ring(p, rf, TILE_RADIUS, snap.now_secs);
@@ -954,14 +960,14 @@ fn draw_settings(p: &Painter, snap: &UiSnapshot<'_>, motion: &mut UiMotion) {
             text_single(
                 p,
                 heading,
-                Rect::from_min_size(pos2(CONTENT_X + 20.0, ys[i] - 34.0), vec2(600.0, 30.0)),
+                Rect::from_min_size(pos2(CONTENT_X + 20.0, ys[i] - 36.0), vec2(600.0, 30.0)),
                 font_strong_small(),
                 alpha(ACCENT, 0.90),
                 Align2::LEFT_CENTER,
             );
         }
         let on = i == sel;
-        let mid_y = ys[i] + row_h * 0.5 - 2.0;
+        let mid_y = ys[i] + row_h * 0.5 - 3.0;
         let end = CONTENT_X + list_w - if on { 56.0 } else { 20.0 };
         let val = setting_value(*id, snap.settings, snap.display);
         text_single(
@@ -987,18 +993,18 @@ fn draw_settings(p: &Painter, snap: &UiSnapshot<'_>, motion: &mut UiMotion) {
         }
     }
 
-    // Right-hand contextual Help & Hardware Facts Card.
+    // Right-hand contextual Help & concise Hardware Facts Card.
     let card_x = 1232.0;
     let card_w = CONTENT_X + CONTENT_W - card_x;
-    let info_card = Rect::from_min_size(pos2(card_x, 154.0), vec2(card_w, 760.0));
+    let info_card = Rect::from_min_size(pos2(card_x, 168.0), vec2(card_w, 690.0));
     fill(p, info_card, PANEL_RADIUS, alpha(CARD, 0.78));
     stroke(p, info_card, PANEL_RADIUS, 1.5, ink_alpha(0.10));
 
-    let x = card_x + 28.0;
-    let w = card_w - 56.0;
+    let x = card_x + 30.0;
+    let w = card_w - 60.0;
     let sel_id = SettingId::ALL[sel];
-    text_single(p, sel_id.name(), Rect::from_min_size(pos2(x, 182.0), vec2(w, 48.0)), font_title(), INK, Align2::LEFT_CENTER);
-    text_wrapped(p, &setting_help(sel_id, snap.settings, snap.display), Rect::from_min_size(pos2(x, 240.0), vec2(w, 190.0)), font_body(), INK);
+    text_single(p, sel_id.name(), Rect::from_min_size(pos2(x, 204.0), vec2(w, 48.0)), font_title(), INK, Align2::LEFT_CENTER);
+    text_wrapped(p, &setting_help(sel_id, snap.settings, snap.display), Rect::from_min_size(pos2(x, 266.0), vec2(w, 180.0)), font_body(), INK);
     text_wrapped(
         p,
         if sel_id.applies_in_game() {
@@ -1006,57 +1012,22 @@ fn draw_settings(p: &Painter, snap: &UiSnapshot<'_>, motion: &mut UiMotion) {
         } else {
             "Applies to the next game you start."
         },
-        Rect::from_min_size(pos2(x, 442.0), vec2(w, 60.0)),
+        Rect::from_min_size(pos2(x, 466.0), vec2(w, 56.0)),
         font_note(),
         ONLINE,
     );
-    hline(p, x, x + w, 514.0, 1.5, ink_alpha(0.14));
+    hline(p, x, x + w, 540.0, 1.5, ink_alpha(0.14));
 
-    let mut fy = 534.0;
+    let mut fy = 570.0;
     let mut fact = |label: &str, value: String| {
-        text_single(p, label, Rect::from_min_size(pos2(x, fy), vec2(170.0, 36.0)), font_small(), MUTED, Align2::LEFT_CENTER);
-        text_ellipsis(p, &value, Rect::from_min_size(pos2(x + 174.0, fy), vec2(w - 174.0, 36.0)), font_small(), INK, Align2::LEFT_CENTER);
-        fy += 44.0;
+        text_single(p, label, Rect::from_min_size(pos2(x, fy), vec2(158.0, 40.0)), font_small(), MUTED, Align2::LEFT_CENTER);
+        text_ellipsis(p, &value, Rect::from_min_size(pos2(x + 162.0, fy), vec2(w - 162.0, 40.0)), font_small(), INK, Align2::LEFT_CENTER);
+        fy += 54.0;
     };
     let d = snap.display;
     fact("Console", console_name(d.console_kind).to_owned());
-    fact("HDMI output", hdmi_output_text(d));
-    fact(
-        "120 Hz modes",
-        if d.supports_4k120 {
-            "Up to 4K".into()
-        } else if d.supports_120hz {
-            "Below 4K".into()
-        } else {
-            "Not reported".into()
-        },
-    );
-    fact(
-        "HDR10",
-        if d.hdr_active {
-            "Active".into()
-        } else if d.supports_hdr {
-            "Supported".into()
-        } else {
-            "Not reported".into()
-        },
-    );
-    fact(
-        "VRR / Tearing",
-        if d.supports_vrr {
-            "Supported".into()
-        } else {
-            "Not reported".into()
-        },
-    );
-    fact(
-        "AV1 decode",
-        if d.supports_av1 {
-            "Hardware".into()
-        } else {
-            "Not available".into()
-        },
-    );
+    fact("TV output", hdmi_output_text(d));
+    fact("TV features", display_features_text(d));
     let (pc_name, _) = active_pc_label(snap);
     fact("Active PC", pc_name);
 }
@@ -1140,7 +1111,7 @@ fn draw_error_screen(
 }
 
 fn dim_backdrop(p: &Painter, amount: f32, now_secs: f64, opened_at: f64) {
-    let t = eased(now_secs, opened_at, 0.19);
+    let t = eased(now_secs, opened_at, 0.14);
     p.rect_filled(Rect::from_min_size(Pos2::ZERO, vec2(W, H)), 0.0, alpha(BLACK, amount * t));
 }
 
@@ -1347,7 +1318,7 @@ fn draw_pairing_modal(
 
     let cx = W * 0.5;
     text_single(p, &format!("Pair with {host_name}"), Rect::from_min_size(pos2(rect.left() + 40.0, rect.top() + 42.0), vec2(w - 80.0, 52.0)), font_headline(), INK, Align2::CENTER_CENTER);
-    text_single(p, "Enter this PIN in Sunshine, Apollo, or Rubylight on your PC:", Rect::from_min_size(pos2(rect.left() + 40.0, rect.top() + 102.0), vec2(w - 80.0, 38.0)), font_body(), MUTED, Align2::CENTER_CENTER);
+    text_single(p, "Enter this PIN in Sunshine or Apollo on your PC:", Rect::from_min_size(pos2(rect.left() + 40.0, rect.top() + 102.0), vec2(w - 80.0, 38.0)), font_body(), MUTED, Align2::CENTER_CENTER);
     p.text(pos2(cx, rect.top() + 214.0), Align2::CENTER_CENTER, pin, font_code(), ACCENT_SOFT);
     if let Some(err) = error {
         text_wrapped(p, err, Rect::from_min_size(pos2(rect.left() + 48.0, rect.top() + 290.0), vec2(w - 96.0, 60.0)), font_small(), Color32::from_rgb(255, 118, 114));
@@ -1488,7 +1459,7 @@ fn draw_quick_menu(
     motion: &mut UiMotion,
     now_secs: f64,
 ) {
-    let t = eased(now_secs, motion.quick_opened_at, 0.19);
+    let t = eased(now_secs, motion.quick_opened_at, 0.14);
     let slide_dx = -(1.0 - t) * 76.0;
     let w = 640.0;
     let h = BOTTOM - TOP;

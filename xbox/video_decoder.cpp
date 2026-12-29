@@ -139,6 +139,7 @@ bool VideoDecoder::open(std::uint32_t codec, std::uint32_t width, std::uint32_t 
     codec_->width = static_cast<int>(width);
     codec_->height = static_cast<int>(height);
     codec_->flags |= AV_CODEC_FLAG_LOW_DELAY;
+    codec_->flags2 |= AV_CODEC_FLAG2_FAST;
     codec_->thread_count = 1;
 
     error = avcodec_open2(codec_, decoder, nullptr);

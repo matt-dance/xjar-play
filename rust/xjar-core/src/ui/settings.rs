@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-only
-//! XNOW-Play-styled Settings model mapped directly onto `nightjar-desktop-config::Settings`.
+//! Simplified 11-row Xbox Settings model mapped onto `nightjar-desktop-config::Settings`.
 
-use nightjar_desktop_config::config::{AudioChannels, CodecPreference, Settings, Upscaling};
+use nightjar_desktop_config::config::{AudioChannels, Settings};
 
 use crate::ffi_types::{
     XJAR_CONSOLE_SERIES_S, XJAR_CONSOLE_SERIES_X, XJAR_CONSOLE_XBOX_ONE, XjarDisplayInfo,
@@ -10,7 +10,7 @@ use crate::stream::{DisplaySync, resolve_stream_params};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Preset {
-    Compatible,
+    Standard,
     Balanced,
     Best,
     Custom,
@@ -19,7 +19,7 @@ pub enum Preset {
 impl Preset {
     pub fn label(self) -> &'static str {
         match self {
-            Preset::Compatible => "Most compatible",
+            Preset::Standard => "Standard",
             Preset::Balanced => "Balanced",
             Preset::Best => "Best",
             Preset::Custom => "Custom",
@@ -34,41 +34,35 @@ pub enum SettingId {
     Resolution = 1,
     FrameRate = 2,
     Bitrate = 3,
-    Codec = 4,
-    Hdr = 5,
-    Upscaling = 6,
-    DisplaySync = 7,
-    StreamStats = 8,
-    AudioChannels = 9,
-    PlayAudioOnHost = 10,
-    UiSounds = 11,
-    Deadzone = 12,
-    Vibration = 13,
+    Hdr = 4,
+    DisplaySync = 5,
+    Audio = 6,
+    StreamStats = 7,
+    Deadzone = 8,
+    Vibration = 9,
+    UiSounds = 10,
 }
 
 impl SettingId {
-    pub const ALL: [SettingId; 14] = [
+    pub const ALL: [SettingId; 11] = [
         SettingId::Preset,
         SettingId::Resolution,
         SettingId::FrameRate,
         SettingId::Bitrate,
-        SettingId::Codec,
         SettingId::Hdr,
-        SettingId::Upscaling,
         SettingId::DisplaySync,
+        SettingId::Audio,
         SettingId::StreamStats,
-        SettingId::AudioChannels,
-        SettingId::PlayAudioOnHost,
-        SettingId::UiSounds,
         SettingId::Deadzone,
         SettingId::Vibration,
+        SettingId::UiSounds,
     ];
 
     pub fn heading(self) -> Option<&'static str> {
         match self {
             SettingId::Preset => Some("Picture"),
-            SettingId::DisplaySync => Some("While playing"),
-            SettingId::Deadzone => Some("Controller"),
+            SettingId::DisplaySync => Some("Playback"),
+            SettingId::Deadzone => Some("Controller & App"),
             _ => None,
         }
     }
@@ -79,28 +73,24 @@ impl SettingId {
             SettingId::Resolution => "Resolution",
             SettingId::FrameRate => "Frame rate",
             SettingId::Bitrate => "Bitrate",
-            SettingId::Codec => "Video codec",
             SettingId::Hdr => "HDR",
-            SettingId::Upscaling => "Upscaling",
             SettingId::DisplaySync => "Display sync",
+            SettingId::Audio => "Audio",
             SettingId::StreamStats => "Stream statistics",
-            SettingId::AudioChannels => "Audio channels",
-            SettingId::PlayAudioOnHost => "Play audio on PC",
-            SettingId::UiSounds => "Menu sounds",
             SettingId::Deadzone => "Stick dead zone",
             SettingId::Vibration => "Vibration",
+            SettingId::UiSounds => "Menu sounds",
         }
     }
 
     pub fn applies_in_game(self) -> bool {
         matches!(
             self,
-            SettingId::Upscaling
-                | SettingId::DisplaySync
+            SettingId::DisplaySync
                 | SettingId::StreamStats
-                | SettingId::UiSounds
                 | SettingId::Deadzone
                 | SettingId::Vibration
+                | SettingId::UiSounds
         )
     }
 }
@@ -127,29 +117,53 @@ pub fn hdmi_output_text(d: &XjarDisplayInfo) -> String {
     )
 }
 
+pub fn display_features_text(d: &XjarDisplayInfo) -> String {
+    let mut parts = Vec::new();
+    if d.supports_4k {
+        parts.push("4K");
+    }
+    if d.supports_120hz {
+        parts.push("120 Hz");
+    }
+    if d.supports_hdr {
+        parts.push("HDR");
+    }
+    if d.supports_vrr {
+        parts.push("VRR");
+    }
+    if parts.is_empty() {
+        "Standard HD".into()
+    } else {
+        parts.join(" · ")
+    }
+}
+
+fn short_res_label(height: u32) -> String {
+    if height >= 2160 {
+        "4K".into()
+    } else {
+        format!("{height}p")
+    }
+}
+
 pub fn picture_summary(settings: &Settings, display: &XjarDisplayInfo) -> String {
     let (_w, h, fps, _br) = resolve_stream_params(settings, display);
-    let res = if h >= 2160 {
-        "4K".to_owned()
-    } else {
-        format!("{h}p")
-    };
     let hdr = if settings.hdr && display.supports_hdr {
         " HDR"
     } else {
         ""
     };
-    format!("{res} at {fps} FPS{hdr}")
+    format!("{} at {fps} FPS{hdr}", short_res_label(h))
 }
 
-fn preset_values(preset: Preset, d: &XjarDisplayInfo) -> (u32, u32, u32, u32, CodecPreference) {
+fn preset_values(preset: Preset, d: &XjarDisplayInfo) -> (u32, u32, u32, u32) {
     match preset {
-        Preset::Compatible => (1920, 1080, 60, 0, CodecPreference::Auto),
+        Preset::Standard => (1920, 1080, 60, 0),
         Preset::Balanced => {
             if d.console_kind == XJAR_CONSOLE_SERIES_X {
-                (2560, 1440, 60, 0, CodecPreference::Auto)
+                (2560, 1440, 60, 0)
             } else {
-                (1920, 1080, if d.supports_120hz { 120 } else { 60 }, 0, CodecPreference::Auto)
+                (1920, 1080, if d.supports_120hz { 120 } else { 60 }, 0)
             }
         }
         Preset::Best => {
@@ -160,16 +174,16 @@ fn preset_values(preset: Preset, d: &XjarDisplayInfo) -> (u32, u32, u32, u32, Co
             } else {
                 60
             };
-            (w, h, fps, 0, CodecPreference::Auto)
+            (w, h, fps, 0)
         }
-        Preset::Custom => (0, 0, 0, 0, CodecPreference::Auto),
+        Preset::Custom => (0, 0, 0, 0),
     }
 }
 
 pub fn current_preset(s: &Settings, d: &XjarDisplayInfo) -> Preset {
-    for p in [Preset::Compatible, Preset::Balanced, Preset::Best] {
-        let (w, h, fps, br, codec) = preset_values(p, d);
-        if s.width == w && s.height == h && s.fps == fps && s.bitrate_kbps == br && s.codec == codec {
+    for p in [Preset::Standard, Preset::Balanced, Preset::Best] {
+        let (w, h, fps, br) = preset_values(p, d);
+        if s.width == w && s.height == h && s.fps == fps && s.bitrate_kbps == br {
             return p;
         }
     }
@@ -181,10 +195,10 @@ pub fn setting_value(id: SettingId, s: &Settings, d: &XjarDisplayInfo) -> String
         SettingId::Preset => current_preset(s, d).label().to_owned(),
         SettingId::Resolution => {
             if s.width == 0 || s.height == 0 {
-                let (rw, rh, _, _) = resolve_stream_params(s, d);
-                format!("Auto ({rw} × {rh})")
+                let (_rw, rh, _, _) = resolve_stream_params(s, d);
+                format!("Auto ({})", short_res_label(rh))
             } else {
-                format!("{} × {}", s.width, s.height)
+                short_res_label(s.height)
             }
         }
         SettingId::FrameRate => {
@@ -203,118 +217,81 @@ pub fn setting_value(id: SettingId, s: &Settings, d: &XjarDisplayInfo) -> String
                 format!("{} Mb/s", (s.bitrate_kbps + 500) / 1000)
             }
         }
-        SettingId::Codec => match s.codec {
-            CodecPreference::H264 => "H.264".into(),
-            CodecPreference::Hevc => "HEVC (H.265)".into(),
-            CodecPreference::Av1 => {
-                if d.supports_av1 {
-                    "AV1".into()
-                } else {
-                    "AV1 (HEVC fallback)".into()
-                }
-            }
-            _ => {
-                if d.supports_av1 {
-                    "Automatic (AV1/HEVC)".into()
-                } else {
-                    "Automatic (HEVC)".into()
-                }
-            }
-        },
         SettingId::Hdr => {
             if s.hdr {
                 if d.supports_hdr {
-                    "On (HDR10)".into()
+                    "On".into()
                 } else {
                     "On (TV SDR)".into()
                 }
             } else {
-                "Off (SDR)".into()
+                "Off".into()
             }
         }
-        SettingId::Upscaling => match s.upscaling {
-            Upscaling::Fsr1 => "FSR 1".into(),
-            Upscaling::Sgsr1 => "SGSR 1".into(),
-            _ => "Bilinear".into(),
-        },
         SettingId::DisplaySync => DisplaySync::from_settings(s, d).label().to_owned(),
-        SettingId::StreamStats => if s.overlay { "Shown" } else { "Hidden" }.into(),
-        SettingId::AudioChannels => match s.audio {
+        SettingId::Audio => match s.audio {
             AudioChannels::Surround51 => "5.1 Surround".into(),
             AudioChannels::Surround71 | AudioChannels::Surround714 => "7.1 Surround".into(),
             _ => "Stereo".into(),
         },
-        SettingId::PlayAudioOnHost => if s.play_audio_on_host { "On" } else { "Off" }.into(),
-        SettingId::UiSounds => if s.ui_sounds { "On" } else { "Off" }.into(),
+        SettingId::StreamStats => if s.overlay { "Shown" } else { "Hidden" }.into(),
         SettingId::Deadzone => format!("{}%", s.deadzone.clamp(0, 30)),
         SettingId::Vibration => if !s.disable_rumble { "On" } else { "Off" }.into(),
+        SettingId::UiSounds => if s.ui_sounds { "On" } else { "Off" }.into(),
     }
 }
 
 pub fn setting_help(id: SettingId, s: &Settings, d: &XjarDisplayInfo) -> String {
     match id {
         SettingId::Preset => format!(
-            "Starting points for {}. Changing resolution, frame rate, bitrate, or codec switches this to Custom.",
+            "Simple starting points for {}. Adjusting resolution, frame rate, or bitrate switches this to Custom.",
             console_name(d.console_kind)
         ),
         SettingId::Resolution => {
-            "Stream resolution requested from your PC. Your Xbox scales the image to its HDMI output.".into()
+            "Choose how sharp your game stream should be. Auto matches your TV resolution.".into()
         }
         SettingId::FrameRate => {
             if !d.supports_120hz {
-                "You can request 120 FPS, though Xbox has not reported a 120 Hz TV mode.".into()
+                "Target smoothness for your stream. Your TV currently reports 60 Hz.".into()
             } else {
-                "Target stream frame rate. Higher frame rates cut motion blur and input delay.".into()
+                "Higher frame rates feel smoother and more responsive.".into()
             }
         }
         SettingId::Bitrate => {
-            "Target video bandwidth sent over your network. Auto picks an ideal bitrate for your resolution and FPS; lower it if frames drop.".into()
-        }
-        SettingId::Codec => {
-            "H.264 stops at 1080p60 SDR on Xbox. HEVC supports 4K120 and HDR10; AV1 requires Series X/S hardware decode support.".into()
+            "How much network bandwidth to use. Auto picks a great rate for home networks; lower it if video stutters.".into()
         }
         SettingId::Hdr => {
             if d.supports_hdr {
-                "Requests HDR10 (10-bit BT.2020 PQ). Your TV switches to HDR10 automatically when an HDR frame arrives.".into()
+                "Turns on HDR when a game outputs HDR. Standard SDR games stay in SDR automatically.".into()
             } else {
-                "Xbox has not reported HDR10 support for the current display, so streams remain in SDR.".into()
+                "Your TV did not report HDR support, so games will stay in standard SDR.".into()
             }
-        }
-        SettingId::Upscaling => {
-            "Spatial upscaler applied on the Xbox GPU when the stream resolution is smaller than your TV output.".into()
         }
         SettingId::DisplaySync => match DisplaySync::from_settings(s, d) {
             DisplaySync::Vrr => {
-                "Least delay: presents each frame immediately with ALLOW_TEARING. Turn on VRR in Xbox Display settings for tear-free pacing.".into()
+                "Lowest delay. Shows each frame as soon as it arrives. Keep VRR on in Xbox display settings for smooth motion.".into()
             }
             DisplaySync::Vsync120 => {
-                "No tearing. Refreshes your TV at 120 Hz so even 60 FPS games wait half as long to appear.".into()
+                "No screen tearing. Refreshes your TV twice as fast so frames appear sooner.".into()
             }
             DisplaySync::Vsync => {
-                if d.supports_120hz || d.supports_vrr {
-                    "No tearing. Standard refresh sync; VSync at 120 Hz or VRR (fastest) lowers latency further.".into()
-                } else {
-                    "No tearing. Waits for each TV refresh before showing the newest decoded frame.".into()
-                }
+                "No screen tearing. Waits cleanly for each TV refresh.".into()
             }
         },
+        SettingId::Audio => {
+            "Choose stereo or surround sound. Surround automatically switches to stereo if your TV only supports stereo.".into()
+        }
         SettingId::StreamStats => {
-            "Shows live frame rate, network delay, and bitrate along the top-left while playing.".into()
-        }
-        SettingId::AudioChannels => {
-            "Opus audio channel layout. Surround layouts fall back cleanly to stereo downmix if the Xbox output is stereo.".into()
-        }
-        SettingId::PlayAudioOnHost => {
-            "Keep playing game audio through your PC's speakers as well as your Xbox.".into()
-        }
-        SettingId::UiSounds => {
-            "Play soft tactile feedback sounds when moving focus, switching tabs, and launching games.".into()
+            "Shows a small live bar with frame rate, delay, and bitrate while playing.".into()
         }
         SettingId::Deadzone => {
-            "Ignore small resting stick drift up to this percentage. Applied immediately in game.".into()
+            "Ignores tiny stick drift near the center. Raise it if your camera moves on its own.".into()
         }
         SettingId::Vibration => {
-            "Pass host controller motor and Xbox impulse trigger rumble through to your controller.".into()
+            "Lets games rumble your controller and triggers.".into()
+        }
+        SettingId::UiSounds => {
+            "Plays gentle clicks as you move through menus.".into()
         }
     }
 }
@@ -323,21 +300,20 @@ pub fn cycle_setting(s: &mut Settings, id: SettingId, dir: i32, d: &XjarDisplayI
     let step = if dir < 0 { -1isize } else { 1isize };
     match id {
         SettingId::Preset => {
-            let presets = [Preset::Compatible, Preset::Balanced, Preset::Best];
+            let presets = [Preset::Standard, Preset::Balanced, Preset::Best];
             let cur = current_preset(s, d);
             let cur_i = match cur {
-                Preset::Compatible => 0isize,
+                Preset::Standard => 0isize,
                 Preset::Balanced => 1,
                 Preset::Best => 2,
                 Preset::Custom => if step > 0 { -1 } else { 3 },
             };
             let next = presets[(cur_i + step).rem_euclid(3) as usize];
-            let (w, h, fps, br, codec) = preset_values(next, d);
+            let (w, h, fps, br) = preset_values(next, d);
             s.width = w;
             s.height = h;
             s.fps = fps;
             s.bitrate_kbps = br;
-            s.codec = codec;
             true
         }
         SettingId::Resolution => {
@@ -358,90 +334,66 @@ pub fn cycle_setting(s: &mut Settings, id: SettingId, dir: i32, d: &XjarDisplayI
             true
         }
         SettingId::FrameRate => {
-            let rates: [u32; 4] = [0, 30, 60, 120];
+            let rates: [u32; 3] = [0, 60, 120];
             let cur = rates.iter().position(|&f| f == s.fps).unwrap_or(0) as isize;
             s.fps = rates[(cur + step).rem_euclid(rates.len() as isize) as usize];
             true
         }
         SettingId::Bitrate => {
-            // Cycle: 0 (Auto) -> 10..=150 Mb/s step 5
+            // Cycle: 0 (Auto) -> 20..=150 Mb/s in clean 10 Mb/s steps.
             let mbps = s.bitrate_kbps / 1000;
             let next_mbps = if mbps == 0 {
-                if step > 0 { 10 } else { 150 }
+                if step > 0 { 20 } else { 150 }
             } else if step > 0 {
-                if mbps >= 150 { 0 } else { ((mbps / 5) + 1) * 5 }
-            } else if mbps <= 10 {
+                if mbps >= 150 { 0 } else { ((mbps / 10) + 1) * 10 }
+            } else if mbps <= 20 {
                 0
             } else {
-                ((mbps.saturating_sub(1)) / 5) * 5
+                ((mbps.saturating_sub(1)) / 10) * 10
             };
             s.bitrate_kbps = next_mbps * 1000;
-            true
-        }
-        SettingId::Codec => {
-            let list = [
-                CodecPreference::Auto,
-                CodecPreference::H264,
-                CodecPreference::Hevc,
-                CodecPreference::Av1,
-            ];
-            let cur = list.iter().position(|&c| c == s.codec).unwrap_or(0) as isize;
-            s.codec = list[(cur + step).rem_euclid(list.len() as isize) as usize];
             true
         }
         SettingId::Hdr => {
             s.hdr = !s.hdr;
             true
         }
-        SettingId::Upscaling => {
-            let list = [Upscaling::Bilinear, Upscaling::Fsr1, Upscaling::Sgsr1];
-            let cur = list.iter().position(|&u| u == s.upscaling).unwrap_or(0) as isize;
-            s.upscaling = list[(cur + step).rem_euclid(list.len() as isize) as usize];
-            true
-        }
         SettingId::DisplaySync => {
             let cur = DisplaySync::from_settings(s, d);
             let next = cur.cycle(dir, d);
-            if next != cur {
-                next.apply_to(s);
-                true
-            } else {
-                false
-            }
+            next.apply_to(s);
+            next != cur
         }
-        SettingId::StreamStats => {
-            s.overlay = !s.overlay;
-            true
-        }
-        SettingId::AudioChannels => {
+        SettingId::Audio => {
             let list = [
                 AudioChannels::Stereo,
                 AudioChannels::Surround51,
                 AudioChannels::Surround71,
             ];
-            let cur = list.iter().position(|&a| a == s.audio).unwrap_or(0) as isize;
+            let cur = match s.audio {
+                AudioChannels::Surround51 => 1isize,
+                AudioChannels::Surround71 | AudioChannels::Surround714 => 2,
+                _ => 0,
+            };
             s.audio = list[(cur + step).rem_euclid(list.len() as isize) as usize];
             true
         }
-        SettingId::PlayAudioOnHost => {
-            s.play_audio_on_host = !s.play_audio_on_host;
+        SettingId::StreamStats => {
+            s.overlay = !s.overlay;
+            true
+        }
+        SettingId::Deadzone => {
+            let next = (s.deadzone as i32 + step as i32 * 2).clamp(0, 30) as u32;
+            let changed = next != s.deadzone;
+            s.deadzone = next;
+            changed
+        }
+        SettingId::Vibration => {
+            s.disable_rumble = !s.disable_rumble;
             true
         }
         SettingId::UiSounds => {
             s.ui_sounds = !s.ui_sounds;
-            true
-        }
-        SettingId::Deadzone => {
-            let next = (s.deadzone as i32 + dir * 2).clamp(0, 30) as u32;
-            if next != s.deadzone {
-                s.deadzone = next;
-                true
-            } else {
-                false
-            }
-        }
-        SettingId::Vibration => {
-            s.disable_rumble = !s.disable_rumble;
             true
         }
     }
