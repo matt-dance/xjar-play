@@ -27,3 +27,8 @@ To link cleanly against `WindowsApp.lib` (`onecoreuap`) with zero desktop Win32 
    - Enabled `keep_tv_focus` and `gui::tv_focus` in `src/ui.rs` when `self.tv` is true on `target_vendor = "uwp"` or `feature = "xbox-tv"`.
 7. **`xbox/shaders/direct.hlsl`**
    - Added `flag(10)` native HDR10 PQ BT.2020 passthrough for Xbox's `DXGI_FORMAT_R10G10B10A2_UNORM` + `DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020` swapchain.
+8. **XJAR Play branding & generic geometric X emblem**
+   - Replaced `t::NIGHTJAR` in `nightjar/desktop-ui/src/ui/design_tokens.rs` with a 12-triangle faceted geometric **X** emblem (`t::XJAR`, aliased as `t::NIGHTJAR` so both `theme/controls.rs` and `first_run/radar.rs` render every triangle).
+   - Upgraded `theme/controls.rs::logo_image` to reuse 4×4 supersampled `logo_rgba(size)`.
+   - Regenerated all 5 Xbox UWP PNG assets (`xbox/Assets/*.png`) with the matching geometric X emblem on `#0b0f1a`.
+   - Renamed user-facing `"Nightjar"` UI strings across `nightjar/desktop-ui`, `nightjar/desktop-config` (including `strings/*.jsonl`), and `nightjar/policy/src/hosts/invite.rs` to `"XJAR"` / `"XJAR Play"`, while preserving GPL-3.0-only attribution to Nightjar (`RamazanKara` and contributors) and Moonlight in `about.rs`, `LICENSE`, and `THIRD_PARTY_NOTICES.md`.

@@ -204,11 +204,11 @@ impl Launcher {
                     if waiting.is_empty() {
                         let prompt = match only.and_then(|id| view.hosts.get(id)) {
                             Some(host) => trf(
-                                "On the new device, select {} in Nightjar or Moonlight.",
+                                "On the new device, select {} in XJAR or Moonlight.",
                                 &[&host.display_name()],
                             ),
                             None => {
-                                tr("On the new device, select this PC in Nightjar or Moonlight.")
+                                tr("On the new device, select this PC in XJAR or Moonlight.")
                                     .to_owned()
                             }
                         };

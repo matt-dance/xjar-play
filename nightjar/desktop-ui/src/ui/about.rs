@@ -6,18 +6,19 @@
 use super::*;
 
 /// Where Source and licenses goes, as on Android.
-pub const SOURCE: &str = "https://github.com/RamazanKara/nightjar";
+pub const SOURCE: &str = "https://github.com/matt-dance/xjar-play";
 
-/// Quiet optional support link, shown alongside Source and licenses.
+/// Quiet optional support link, retained for upstream reference.
+#[allow(dead_code)]
 pub const SUPPORT: &str = "https://buymeacoffee.com/RamazanKara";
 
 /// The app's name, a name in every language.
-const NAME: &str = "Nightjar";
+const NAME: &str = "XJAR Play";
 
 /// The copyright line: a legal notice, the same in every language.
-const COPYRIGHT: &str = "Copyright © 2026 RamazanKara · GPL-3.0-only";
+const COPYRIGHT: &str = "Copyright © 2026 XJAR Play & Nightjar contributors · GPL-3.0-only";
 
-/// One project Nightjar comes from or builds on.
+/// One project XJAR Play comes from or builds on.
 pub(super) struct Credit {
     pub name: &'static str,
     /// Its authors; "and contributors" follows where `contributors`.
@@ -26,8 +27,14 @@ pub(super) struct Credit {
     pub licence: &'static str,
 }
 
-/// The projects Nightjar is a fork of or ports from, all GPL-3.0, Moonlight first.
-pub(super) const CREDITS: [Credit; 9] = [
+/// The projects XJAR Play is a fork of or ports from, all GPL-3.0, Nightjar and Moonlight first.
+pub(super) const CREDITS: [Credit; 10] = [
+    Credit {
+        name: "Nightjar",
+        by: "RamazanKara",
+        contributors: true,
+        licence: "GPL-3.0",
+    },
     Credit {
         name: "Moonlight Android",
         by: "Cameron Gutman, Diego Waxemberg, Aaron Neyer, Andrew Hennessy",
@@ -120,7 +127,7 @@ impl Launcher {
             );
             ui.label(
                 RichText::new(trf(
-                    "Version {} · Based on Moonlight (GPL-3.0)",
+                    "Version {} · Based on Nightjar & Moonlight (GPL-3.0)",
                     &[&crate::VERSION],
                 ))
                 .font(regular(text::BODY))
@@ -139,10 +146,6 @@ impl Launcher {
                 }
                 if source.clicked() {
                     commands.push(Command::OpenSource);
-                }
-                let support = quiet_button(ui, "Support development");
-                if support.clicked() {
-                    commands.push(Command::OpenWebUi(SUPPORT.into()));
                 }
                 if (crate::platform_hooks::hooks().self_update_checks)() {
                     let checking = matches!(self.update_status, UpdateCheckStatus::Checking);
@@ -220,7 +223,7 @@ pub(super) fn update_status_line(status: &UpdateCheckStatus) -> Option<(String, 
         UpdateCheckStatus::Checking => Some((tr("Checking for updates…").to_owned(), false)),
         UpdateCheckStatus::UpToDate => Some((tr("You have the latest version").to_owned(), false)),
         UpdateCheckStatus::Available(version) => {
-            Some((trf("Nightjar {} is available.", &[version]), false))
+            Some((trf("XJAR {} is available.", &[version]), false))
         }
         UpdateCheckStatus::Failed => Some((
             tr("Couldn’t check for updates. Check your internet connection, or try again later.")

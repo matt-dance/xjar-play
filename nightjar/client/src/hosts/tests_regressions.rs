@@ -1060,7 +1060,7 @@ fn poll_host_and_poll_over_the_internet_skip_wan_when_internet_play_disabled() {
     )
     .expect_err("poll_over_the_internet_cancellable must refuse when internet play is off");
     assert!(
-        fail.reason.contains("off in Nightjar's settings"),
+        fail.reason.contains("off in XJAR's settings"),
         "unexpected refusal reason: {}",
         fail.reason
     );

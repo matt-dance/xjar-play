@@ -1,18 +1,17 @@
 // SPDX-License-Identifier: GPL-3.0-only
 //! Bridges `nightjar_core::session::Session` to the Xbox C++/WinRT shell callbacks.
 
-use std::net::IpAddr;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::mpsc::Sender;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use nightjar_core::control::ControlEvent;
-use nightjar_core::http::{HostClient, LaunchRequest};
+use nightjar_core::http::{HostClient, LaunchRequest, asks_to_confirm_replace};
 use nightjar_core::sdp::{
     AudioConfiguration, CAPABILITY_DIRECT_SUBMIT, CAPABILITY_REFERENCE_FRAME_INVALIDATION_AV1,
     CAPABILITY_REFERENCE_FRAME_INVALIDATION_HEVC, COLOR_RANGE_FULL, COLOR_RANGE_LIMITED,
-    COLORSPACE_REC_709, COLORSPACE_REC_2020, ENCFLG_ALL, ENCFLG_AUDIO, SCM_H264, StreamConfig,
+    COLORSPACE_REC_709, COLORSPACE_REC_2020, ENCFLG_ALL, SCM_H264, StreamConfig,
     VIDEO_FORMAT_AV1_MAIN8, VIDEO_FORMAT_AV1_MAIN10, VIDEO_FORMAT_H264, VIDEO_FORMAT_H265,
     VIDEO_FORMAT_H265_MAIN10, VIDEO_FORMAT_MASK_AV1, VIDEO_FORMAT_MASK_H265,
     VIDEO_FORMAT_MASK_10BIT,
@@ -34,6 +33,7 @@ use crate::ffi_types::{
 pub enum StreamEvent {
     Stage(String),
     Started(Box<RunningStream>),
+    NeedsConfirmReplace { running: String },
     Failed(String),
     Terminated(i32),
 }
@@ -43,8 +43,12 @@ pub struct StreamLaunchArgs {
     pub host_name: String,
     pub address: String,
     pub app_id: i32,
+    pub app_uuid: String,
     pub app_name: String,
+    pub running_app_name: String,
     pub resume: bool,
+    pub confirm_replace: bool,
+    pub quit_first: bool,
     pub client: HostClient,
     pub info: ServerInfo,
     pub settings: Settings,
@@ -350,44 +354,6 @@ pub fn resolve_stream_params(settings: &Settings, display: &XjarDisplayInfo) -> 
     (width, height, fps, bitrate_kbps)
 }
 
-/// Keep video unencrypted on LAN (matching Moonlight / Nightjar webOS) so neither host nor Xbox
-/// wastes CPU encrypting tens of Mbps on a private home network; encrypt audio and input always.
-pub fn encryption_flags_for_address(address: &str) -> u32 {
-    let trimmed = address
-        .trim()
-        .trim_start_matches('[')
-        .trim_end_matches(']');
-    let Ok(ip) = trimmed.parse::<IpAddr>() else {
-        return ENCFLG_ALL;
-    };
-    let is_local = match ip {
-        IpAddr::V4(v4) => {
-            let o = v4.octets();
-            v4.is_private()
-                || v4.is_loopback()
-                || v4.is_link_local()
-                || (o[0] == 100 && (o[1] & 0xC0) == 64)
-        }
-        IpAddr::V6(v6) => {
-            if let Some(v4) = v6.to_ipv4_mapped() {
-                let o = v4.octets();
-                v4.is_private()
-                    || v4.is_loopback()
-                    || v4.is_link_local()
-                    || (o[0] == 100 && (o[1] & 0xC0) == 64)
-            } else {
-                let s = v6.segments()[0];
-                v6.is_loopback() || (s & 0xFE00) == 0xFC00 || (s & 0xFFC0) == 0xFE80
-            }
-        }
-    };
-    if is_local {
-        ENCFLG_AUDIO
-    } else {
-        ENCFLG_ALL
-    }
-}
-
 fn random_key_and_id() -> ([u8; 16], i32) {
     let rng = SystemRandom::new();
     let mut ri_key = [0u8; 16];
@@ -434,8 +400,19 @@ pub fn spawn_launch(
 
             let (ri_key, ri_key_id) = random_key_and_id();
 
+            if args.quit_first {
+                platform.log(0, "STREAM cancelling running app before launch");
+                if let Err(e) = args.client.cancel() {
+                    platform.log(1, &format!("STREAM pre-launch cancel failed: {e}"));
+                }
+                if interrupt.is_interrupted() {
+                    return;
+                }
+            }
+
             let req = LaunchRequest {
                 app_id: args.app_id,
+                app_uuid: args.app_uuid.clone(),
                 width,
                 height,
                 fps,
@@ -453,8 +430,18 @@ pub fn spawn_launch(
                 virtual_display_dpi: args.settings.virtual_display_dpi,
                 host_display: args.settings.host_display.into(),
                 rate_change: true,
+                confirm_replace: args.confirm_replace,
                 ..LaunchRequest::default()
             };
+
+            let verb = if args.resume { "resume" } else { "launch" };
+            platform.log(
+                0,
+                &format!(
+                    "STREAM http {verb} host={} ({}) app={} ({}) {width}x{height}@{fps} bitrate={bitrate_kbps}kbps confirm_replace={}",
+                    args.host_name, args.address, args.app_name, args.app_id, args.confirm_replace
+                ),
+            );
 
             let launch_res = if args.resume {
                 args.client.resume(&req, &args.info)
@@ -465,12 +452,21 @@ pub fn spawn_launch(
             let reply = match launch_res {
                 Ok(Some(r)) => r,
                 Ok(None) => {
+                    platform.log(2, &format!("STREAM http {verb} returned gamesession=0"));
                     let _ = tx.send(StreamEvent::Failed(
                         "Host declined to start the session".into(),
                     ));
                     return;
                 }
+                Err(e) if asks_to_confirm_replace(&e) => {
+                    platform.log(1, "STREAM host asked to confirm replacing running app");
+                    let _ = tx.send(StreamEvent::NeedsConfirmReplace {
+                        running: args.running_app_name,
+                    });
+                    return;
+                }
                 Err(e) => {
+                    platform.log(2, &format!("STREAM http {verb} error: {e}"));
                     let _ = tx.send(StreamEvent::Failed(format!("Host refused launch: {e}")));
                     return;
                 }
@@ -484,12 +480,19 @@ pub fn spawn_launch(
                 .stream_address
                 .clone()
                 .unwrap_or_else(|| args.address.clone());
+            platform.log(
+                0,
+                &format!(
+                    "STREAM http ok stream_addr={stream_addr} rtsp_url={}",
+                    reply.rtsp_session_url.as_deref().unwrap_or("<none>")
+                ),
+            );
             let scm = {
                 let raw = args.info.trusted_codec_mode_support();
                 if raw != 0 { raw } else { SCM_H264 }
             };
             let supported_formats = pick_video_formats(&args.settings, &args.display);
-            let encryption_flags = encryption_flags_for_address(&stream_addr);
+            let encryption_flags = ENCFLG_ALL;
             let mut ri_iv = [0u8; 16];
             ri_iv[..4].copy_from_slice(&ri_key_id.to_be_bytes());
             let mut stream_cfg = StreamConfig::default();
@@ -588,7 +591,21 @@ pub fn spawn_launch(
                     })));
                 }
                 Err(e) => {
-                    let _ = tx.send(StreamEvent::Failed(format!("Stream connection failed: {e}")));
+                    platform.log(
+                        2,
+                        &format!(
+                            "STREAM Session::start failed stage={} code={} msg={}",
+                            e.stage.name(),
+                            e.code,
+                            e.message
+                        ),
+                    );
+                    let _ = tx.send(StreamEvent::Failed(format!(
+                        "{} failed (code {}): {}",
+                        e.stage.name(),
+                        e.code,
+                        e.message
+                    )));
                 }
             }
         });
@@ -634,22 +651,24 @@ mod tests {
     }
 
     #[test]
-    fn encryption_flags_lan_vs_remote() {
-        assert_eq!(encryption_flags_for_address("192.168.1.42"), ENCFLG_AUDIO);
-        assert_eq!(encryption_flags_for_address("10.0.0.5"), ENCFLG_AUDIO);
-        assert_eq!(encryption_flags_for_address("172.16.4.8"), ENCFLG_AUDIO);
-        assert_eq!(encryption_flags_for_address("100.64.0.10"), ENCFLG_AUDIO);
-        assert_eq!(encryption_flags_for_address("127.0.0.1"), ENCFLG_AUDIO);
-        assert_eq!(encryption_flags_for_address("[::1]"), ENCFLG_AUDIO);
-        assert_eq!(encryption_flags_for_address("[fd00::1]"), ENCFLG_AUDIO);
-        assert_eq!(encryption_flags_for_address("[fe80::1]"), ENCFLG_AUDIO);
-        assert_eq!(
-            encryption_flags_for_address("[::ffff:192.168.1.10]"),
-            ENCFLG_AUDIO
-        );
+    fn resolve_stream_params_handles_120hz_and_hdr_video_formats() {
+        let mut settings = Settings::default();
+        settings.fps = 120;
+        let uhd120 = XjarDisplayInfo {
+            width: 3840,
+            height: 2160,
+            refresh_hz: 120,
+            supports_hdr: true,
+            supports_av1: true,
+            ..Default::default()
+        };
+        let (w, h, fps, bitrate_kbps) = resolve_stream_params(&settings, &uhd120);
+        assert_eq!((w, h, fps), (3840, 2160, 120));
+        assert!(bitrate_kbps >= 80_000);
 
-        assert_eq!(encryption_flags_for_address("8.8.8.8"), ENCFLG_ALL);
-        assert_eq!(encryption_flags_for_address("play.example.com"), ENCFLG_ALL);
-        assert_eq!(encryption_flags_for_address("[2001:db8::1]"), ENCFLG_ALL);
+        settings.hdr = true;
+        let formats = pick_video_formats(&settings, &uhd120);
+        assert_ne!(formats & VIDEO_FORMAT_H265_MAIN10, 0);
+        assert_ne!(formats & VIDEO_FORMAT_AV1_MAIN10, 0);
     }
 }

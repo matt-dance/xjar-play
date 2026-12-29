@@ -24,7 +24,9 @@ use nightjar_desktop_ui::glyphs::Style;
 use nightjar_desktop_ui::hosts_model::{Apps, Art, Host as UiHost, Hosts as UiHosts, Reach};
 use nightjar_desktop_ui::input_source::InputSource;
 use nightjar_desktop_ui::theme;
-use nightjar_desktop_ui::ui::{Command, ConnectingView, Dialog, Launcher, Screen, View};
+use nightjar_desktop_ui::ui::{
+    Command, ConnectingView, Dialog, Failure, Launcher, Screen, View, settings_line,
+};
 use nightjar_policy::hosts::{DEFAULT_HTTP_PORT, HostReachState};
 use nightjar_policy::http::{App as HostApp, ServerInfo};
 
@@ -38,10 +40,21 @@ use crate::ffi_types::{
     XjarDisplayInfo, XjarFrame,
 };
 use crate::mdns::{DiscoveredHost, MdnsBrowser};
-use crate::stream::{RunningStream, StreamEvent, StreamLaunchArgs, codec_name, spawn_launch};
+use crate::stream::{
+    RunningStream, StreamEvent, StreamLaunchArgs, codec_name, resolve_stream_params, spawn_launch,
+};
 
 const MAX_COVER_TEXTURES: usize = 48;
 const MAX_WIDE_TEXTURES: usize = 4;
+
+#[derive(Clone)]
+struct LaunchRecord {
+    host_id: u64,
+    app_id: i32,
+    resume: bool,
+    view: ConnectingView,
+    settings_line: String,
+}
 
 enum WorkerEvent {
     HostsChanged,
@@ -83,6 +96,9 @@ pub struct XjarApp {
     events_rx: Receiver<WorkerEvent>,
     pending_input: Vec<Event>,
     connecting: Option<(ConnectingView, Arc<Interrupt>)>,
+    connecting_started_at: f64,
+    last_launch: Option<LaunchRecord>,
+    active_stream_view: Option<(ConnectingView, String)>,
     running: Arc<Mutex<Option<RunningStream>>>,
     streaming_flag: Arc<AtomicBool>,
     wants_game_input_flag: Arc<AtomicBool>,
@@ -147,6 +163,7 @@ impl XjarApp {
                 let _ = tx.send(WorkerEvent::HostsChanged);
             })));
         }
+        manager.pool().set_device_name("XJAR (Xbox)");
         manager.set_poll_cadence(4_000, 8_000);
         manager.start_polling();
 
@@ -178,6 +195,9 @@ impl XjarApp {
             events_rx,
             pending_input: Vec::new(),
             connecting: None,
+            connecting_started_at: 0.0,
+            last_launch: None,
+            active_stream_view: None,
             running: Arc::new(Mutex::new(None)),
             streaming_flag: Arc::new(AtomicBool::new(false)),
             wants_game_input_flag: Arc::new(AtomicBool::new(false)),
@@ -235,6 +255,12 @@ impl XjarApp {
         }
 
         let streaming = self.is_streaming();
+        if !streaming && self.connecting.is_some() {
+            if nav_key == XJAR_NAV_CONFIRM && (self.last_time - self.connecting_started_at) < 0.75
+            {
+                return;
+            }
+        }
         if !streaming && self.connecting.is_none() {
             if matches!(nav_key, XJAR_NAV_LB | XJAR_NAV_RB) {
                 let mut cmds = Vec::new();
@@ -576,6 +602,7 @@ impl XjarApp {
                 self.focus_recover_budget = 2;
             }
             if !self.osk_open
+                && self.connecting.is_none()
                 && !egui::Popup::is_any_open(&self.egui)
                 && self.launcher.screen != Screen::HdrCalibration
                 && !has_focus
@@ -921,7 +948,15 @@ impl XjarApp {
                         }
                     }
                     StreamEvent::Started(running) => {
-                        self.connecting = None;
+                        let started_view = self.connecting.take().map(|(v, _)| v);
+                        if let Some(view) = started_view {
+                            let sline = self
+                                .last_launch
+                                .as_ref()
+                                .map(|l| l.settings_line.clone())
+                                .unwrap_or_default();
+                            self.active_stream_view = Some((view, sline));
+                        }
                         self.drop_all_covers();
                         self.manager.set_polling_paused(true);
                         let hdr = running.hdr;
@@ -942,15 +977,52 @@ impl XjarApp {
                         self.update_input_flags();
                         self.play_ui_sound(XJAR_SOUND_LAUNCH_GAME);
                     }
-                    StreamEvent::Failed(msg) => {
+                    StreamEvent::NeedsConfirmReplace { running } => {
                         self.connecting = None;
+                        self.platform
+                            .log(1, "STREAM showing ConfirmReplace dialog");
+                        let app = self
+                            .last_launch
+                            .as_ref()
+                            .map(|l| l.view.app.clone())
+                            .unwrap_or_else(|| "this app".into());
+                        self.launcher.ask(Dialog::ConfirmReplace {
+                            app,
+                            running,
+                            played_on: None,
+                            can_pause: false,
+                        });
+                    }
+                    StreamEvent::Failed(msg) => {
+                        let view = self
+                            .connecting
+                            .take()
+                            .map(|(v, _)| v)
+                            .or_else(|| self.last_launch.as_ref().map(|l| l.view.clone()));
+                        let sline = self.last_launch.as_ref().map(|l| l.settings_line.clone());
                         self.play_ui_sound(XJAR_SOUND_ERROR_SOFT);
                         self.platform.log(2, &format!("STREAM launch failed: {msg}"));
+                        if let Some(launch) = view {
+                            self.launcher.start_failed(launch, msg, sline);
+                        } else {
+                            self.launcher.message("The stream could not start", msg);
+                        }
                     }
                     StreamEvent::Terminated(code) => {
+                        let ended = self.active_stream_view.take();
                         self.platform
                             .log(1, &format!("STREAM terminated code={code}"));
                         self.stop_active_stream();
+                        if code != 0
+                            && let Some((view, sline)) = ended
+                        {
+                            self.launcher.connection_failed(
+                                view,
+                                format!("The stream ended unexpectedly (error {code})."),
+                                Some(sline),
+                                Failure::Stream,
+                            );
+                        }
                     }
                 },
             }
@@ -1059,7 +1131,26 @@ impl XjarApp {
             Command::Launch { host, app, resume }
             | Command::LaunchUnasked { host, app, resume }
             | Command::StreamHereToo { host, app, resume } => {
-                self.start_stream(host, app, resume);
+                self.start_stream_opts(host, app, resume, false, false);
+            }
+            Command::QuitAndLaunch { host, app, .. } => {
+                self.start_stream_opts(host, app, false, false, true);
+            }
+            Command::ContinueHere { host, app } => {
+                self.start_stream_opts(host, app, true, false, false);
+            }
+            Command::ConfirmReplace => {
+                if let Some(last) = self.last_launch.clone() {
+                    self.start_stream_opts(last.host_id, last.app_id, false, true, false);
+                }
+            }
+            Command::RetryLaunch => {
+                if let Some(last) = self.last_launch.clone() {
+                    self.start_stream_opts(last.host_id, last.app_id, last.resume, false, false);
+                }
+            }
+            Command::TestConnection => {
+                self.launcher.test_connection(Arc::new(|| {}));
             }
             Command::QuitApp { host, .. } => {
                 if let Some(uuid) = self.uuid_for_id(host) {
@@ -1067,7 +1158,14 @@ impl XjarApp {
                 }
             }
             Command::CancelConnect => {
-                if let Some((_, interrupt)) = self.connecting.take() {
+                if let Some((view, interrupt)) = self.connecting.take() {
+                    self.platform.log(
+                        0,
+                        &format!(
+                            "STREAM connecting cancelled app={} host={}",
+                            view.app, view.host
+                        ),
+                    );
                     interrupt.interrupt();
                 }
             }
@@ -1207,21 +1305,47 @@ impl XjarApp {
         }
     }
 
-    fn start_stream(&mut self, host_id: u64, app_id: i32, resume: bool) {
+    fn start_stream_opts(
+        &mut self,
+        host_id: u64,
+        app_id: i32,
+        resume: bool,
+        confirm_replace: bool,
+        quit_first: bool,
+    ) {
+        if self.connecting.is_some() || self.is_streaming() {
+            self.platform.log(
+                1,
+                "STREAM ignoring launch request while connecting or streaming",
+            );
+            return;
+        }
         let Some(uuid) = self.uuid_for_id(host_id) else {
+            let msg = "Selected PC is no longer available.".to_owned();
+            self.platform.log(2, &format!("STREAM {msg}"));
+            self.launcher.message("The stream could not start", msg);
             return;
         };
         let Some(snap) = self.manager.get_snapshot(&uuid) else {
+            let msg = "Selected PC could not be found.".to_owned();
+            self.platform.log(2, &format!("STREAM {msg}"));
+            self.launcher.message("The stream could not start", msg);
             return;
         };
         let ep = snap.request_endpoint();
-        let Ok((client, _)) = self.manager.pool().take(
+        let (client, _) = match self.manager.pool().take(
             &ep.address,
             ep.port,
             snap.request_https_port(),
             snap.entry.server_certificate_der().as_deref(),
-        ) else {
-            return;
+        ) {
+            Ok(pair) => pair,
+            Err(e) => {
+                let msg = format!("Could not connect to PC: {e}");
+                self.platform.log(2, &format!("STREAM {msg}"));
+                self.launcher.message("The stream could not start", msg);
+                return;
+            }
         };
         let Some(info) = snap.server_info.clone().or_else(|| {
             self.model
@@ -1230,34 +1354,85 @@ impl XjarApp {
                 .find(|h| h.id == host_id)
                 .and_then(|h| h.info.clone())
         }) else {
+            let msg = "Waiting for PC details. Try again in a moment.".to_owned();
             self.platform
                 .log(2, "STREAM cannot launch before server_info is available");
+            self.launcher.message("The stream could not start", msg);
+            self.fetch_apps_for_uuid(&uuid);
             return;
         };
-        let app_name = self
+        let (app_name, app_uuid, running_app_name) = self
             .model
             .list
             .iter()
             .find(|h| h.id == host_id)
-            .and_then(|h| match &h.apps {
-                Apps::Loaded(apps) => apps.iter().find(|a| a.id == app_id).map(|a| a.name.clone()),
-                _ => None,
+            .map(|h| match &h.apps {
+                Apps::Loaded(apps) => {
+                    let app = apps.iter().find(|a| a.id == app_id);
+                    let name = app
+                        .map(|a| a.name.clone())
+                        .unwrap_or_else(|| format!("App {app_id}"));
+                    let auuid = app.map(|a| a.uuid.clone()).unwrap_or_default();
+                    let running = (info.current_game != 0)
+                        .then(|| {
+                            apps.iter()
+                                .find(|a| a.id == info.current_game)
+                                .map(|a| a.name.clone())
+                        })
+                        .flatten()
+                        .unwrap_or_else(|| "the running game".to_owned());
+                    (name, auuid, running)
+                }
+                _ => (
+                    format!("App {app_id}"),
+                    String::new(),
+                    "the running game".to_owned(),
+                ),
             })
-            .unwrap_or_else(|| format!("App {app_id}"));
+            .unwrap_or_else(|| {
+                (
+                    format!("App {app_id}"),
+                    String::new(),
+                    "the running game".to_owned(),
+                )
+            });
         let host_name = self.host_name(&uuid);
+        let view = ConnectingView {
+            app: app_name.clone(),
+            host: host_name.clone(),
+            stage: "Connecting…".into(),
+            host_id,
+            app_id,
+            notice: None,
+            hint: None,
+        };
+        let sline = settings_line(resolve_stream_params(&self.launcher.settings, &self.display));
         let interrupt = Arc::new(Interrupt::default());
-        self.connecting = Some((
-            ConnectingView {
-                app: app_name.clone(),
-                host: host_name.clone(),
-                stage: "Connecting…".into(),
-                host_id,
-                app_id,
-                notice: None,
-                hint: None,
-            },
-            Arc::clone(&interrupt),
-        ));
+        // Drop any queued Enter/confirm presses so frame 1 of the connecting screen cannot cancel immediately.
+        self.pending_input.retain(|ev| {
+            !matches!(
+                ev,
+                Event::Key {
+                    key: Key::Enter,
+                    ..
+                }
+            )
+        });
+        self.connecting_started_at = self.last_time;
+        self.last_launch = Some(LaunchRecord {
+            host_id,
+            app_id,
+            resume,
+            view: view.clone(),
+            settings_line: sline,
+        });
+        self.connecting = Some((view, Arc::clone(&interrupt)));
+        self.platform.log(
+            0,
+            &format!(
+                "STREAM start_stream host={host_name} app={app_name} ({app_id}) resume={resume} confirm_replace={confirm_replace} quit_first={quit_first}"
+            ),
+        );
         let (stx, srx) = mpsc::channel();
         let main_tx = self.events_tx.clone();
         let _ = std::thread::spawn(move || {
@@ -1273,8 +1448,12 @@ impl XjarApp {
                 host_name,
                 address: ep.address,
                 app_id,
+                app_uuid,
                 app_name,
+                running_app_name,
                 resume,
+                confirm_replace,
+                quit_first,
                 client,
                 info,
                 settings: self.launcher.settings.clone(),
@@ -1597,6 +1776,120 @@ mod tests {
         assert!(!frame.interactive_overlay);
 
         app.streaming_flag.store(false, Ordering::Release);
+        drop(app);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn stream_failure_opens_connect_failed_dialog() {
+        let (mut app, dir) = make_test_app("launch-failure");
+        let view = ConnectingView {
+            app: "Desktop".into(),
+            host: "Gaming PC".into(),
+            stage: "Connecting…".into(),
+            host_id: 1,
+            app_id: 100,
+            notice: None,
+            hint: None,
+        };
+        app.last_launch = Some(LaunchRecord {
+            host_id: 1,
+            app_id: 100,
+            resume: false,
+            view: view.clone(),
+            settings_line: "1920 × 1080 at 60 fps, 20 Mbps".into(),
+        });
+        app.connecting = Some((view, Arc::new(Interrupt::default())));
+        let _ = app
+            .events_tx
+            .send(WorkerEvent::Stream(StreamEvent::Failed(
+                "Host refused launch: test error".into(),
+            )));
+        let mut frame = XjarFrame::default();
+        app.tick(1920, 1080, 1.5, 1.0, &mut frame);
+        assert!(app.connecting.is_none());
+        assert!(
+            matches!(
+                &app.launcher.dialog,
+                Dialog::ConnectFailed { body, .. } if body.contains("Host refused launch: test error")
+            ),
+            "expected ConnectFailed dialog"
+        );
+        drop(app);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn connecting_ignores_immediate_confirm_bounce_but_allows_back() {
+        let (mut app, dir) = make_test_app("connect-bounce");
+        let view = ConnectingView {
+            app: "Desktop".into(),
+            host: "Gaming PC".into(),
+            stage: "Connecting…".into(),
+            host_id: 1,
+            app_id: 100,
+            notice: None,
+            hint: None,
+        };
+        app.connecting = Some((view, Arc::new(Interrupt::default())));
+        app.connecting_started_at = 1.0;
+        let mut frame = XjarFrame::default();
+        app.tick(1920, 1080, 1.5, 1.1, &mut frame);
+        app.push_nav_key(XJAR_NAV_CONFIRM, true, false);
+        app.push_nav_key(XJAR_NAV_CONFIRM, false, false);
+        app.tick(1920, 1080, 1.5, 1.15, &mut frame);
+        assert!(
+            app.connecting.is_some(),
+            "confirm bounce within 0.75s must not cancel connect"
+        );
+
+        app.push_nav_key(XJAR_NAV_BACK, true, false);
+        app.push_nav_key(XJAR_NAV_BACK, false, false);
+        app.tick(1920, 1080, 1.5, 1.2, &mut frame);
+        assert!(
+            app.connecting.is_none(),
+            "back button must cancel connecting immediately"
+        );
+        drop(app);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn needs_confirm_replace_opens_dialog() {
+        let (mut app, dir) = make_test_app("confirm-replace");
+        let view = ConnectingView {
+            app: "Cyberpunk".into(),
+            host: "Gaming PC".into(),
+            stage: "Connecting…".into(),
+            host_id: 1,
+            app_id: 200,
+            notice: None,
+            hint: None,
+        };
+        app.last_launch = Some(LaunchRecord {
+            host_id: 1,
+            app_id: 200,
+            resume: false,
+            view: view.clone(),
+            settings_line: "1920 × 1080 at 60 fps, 20 Mbps".into(),
+        });
+        app.connecting = Some((view, Arc::new(Interrupt::default())));
+        let _ = app
+            .events_tx
+            .send(WorkerEvent::Stream(StreamEvent::NeedsConfirmReplace {
+                running: "Desktop".into(),
+            }));
+        let mut frame = XjarFrame::default();
+        app.tick(1920, 1080, 1.5, 1.0, &mut frame);
+        assert!(app.connecting.is_none());
+        assert!(
+            matches!(
+                &app.launcher.dialog,
+                Dialog::ConfirmReplace { app, running, .. }
+                    if app == "Cyberpunk" && running == "Desktop"
+            ),
+            "expected ConfirmReplace dialog"
+        );
         drop(app);
         let _ = std::fs::remove_dir_all(&dir);
     }

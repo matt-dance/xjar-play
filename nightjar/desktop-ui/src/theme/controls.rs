@@ -464,14 +464,14 @@ fn paint_bar(ui: &egui::Ui, rect: egui::Rect, reach: f32, along: f32) -> egui::P
     center
 }
 
-/// The colour of the folded bird at a point of its 64-unit square; `None` beside it.
+/// The colour of the geometric XJAR mark at a point of its 64-unit square; `None` beside it.
 fn mark_at(x: f32, y: f32) -> Option<Color32> {
-    let faces = t::NIGHTJAR.iter().rev();
+    let faces = t::XJAR.iter().rev();
     let mut hit = faces.filter(|(_, face)| inside(face, x, y));
     hit.next().map(|(colour, _)| *colour)
 }
 
-/// The folded bird as straight RGBA pixels, `size` square, 4x4 supersampled: the tray's icon.
+/// The geometric XJAR mark as straight RGBA pixels, `size` square, 4x4 supersampled.
 pub fn logo_rgba(size: usize) -> Vec<u8> {
     let scale = 64.0 / size as f32;
     let mut out = vec![0u8; size * size * 4];
@@ -501,26 +501,17 @@ pub fn logo_rgba(size: usize) -> Vec<u8> {
 
 /// The launcher header caches this texture at four times its display size.
 pub fn logo_image(size: usize) -> egui::ColorImage {
-    let mut image = egui::ColorImage::filled([size, size], Color32::TRANSPARENT);
-    let scale = 64.0 / size as f32;
-    for y in 0..size {
-        for x in 0..size {
-            if let Some(colour) = mark_at((x as f32 + 0.5) * scale, (y as f32 + 0.5) * scale) {
-                image[(x, y)] = colour;
-            }
-        }
-    }
-    image
+    egui::ColorImage::from_rgba_unmultiplied([size, size], &logo_rgba(size))
 }
 
 #[test]
-fn folded_mark_keeps_the_wing_beak_and_tail_on_a_clear_canvas() {
+fn geometric_x_mark_fills_arms_and_center_on_clear_canvas() {
     let mark = logo_image(128);
-    for (x, y) in [(7, 9), (57, 23), (12, 55), (34, 30)] {
+    for (x, y) in [(14, 14), (50, 14), (14, 50), (50, 50), (32, 32)] {
         assert_eq!(mark[(2 * x, 2 * y)].a(), 255);
     }
-    for (x, y) in [(1, 1), (12, 36), (61, 43), (63, 63)] {
+    for (x, y) in [(2, 2), (32, 4), (32, 60), (62, 62)] {
         assert_eq!(mark[(2 * x, 2 * y)], Color32::TRANSPARENT);
     }
-    assert_ne!(mark[(68, 60)], mark[(92, 54)]);
+    assert_ne!(mark[(32, 24)], mark[(96, 104)]);
 }

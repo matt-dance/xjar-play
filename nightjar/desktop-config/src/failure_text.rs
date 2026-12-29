@@ -95,7 +95,7 @@ pub fn no_video_text(http_port: u16) -> String {
 /// used up, so the next start tests again.
 pub fn jumbo_untested_text() -> &'static str {
     tr(
-        "Jumbo frames passed a network test here before, so this start skipped it. Start the stream again and Nightjar tests the network first.",
+        "Jumbo frames passed a network test here before, so this start skipped it. Start the stream again and XJAR tests the network first.",
     )
 }
 
@@ -122,14 +122,14 @@ pub fn added_pc_silent_text(ios: bool, answered: bool) -> String {
         return silent.to_owned();
     }
     let permission = tr(
-        "Can’t find a PC. Allow Nightjar in Settings › Privacy & Security › Local Network, and check that this device and the PC are on the same network.",
+        "Can’t find a PC. Allow XJAR in Settings › Privacy & Security › Local Network, and check that this device and the PC are on the same network.",
     );
     format!("{silent}\n\n{permission}")
 }
 
 /// The app went to the background and took the stream with it.
 pub fn left_app_text() -> &'static str {
-    tr("The stream stopped when you left Nightjar. The game is still running on the PC.")
+    tr("The stream stopped when you left XJAR. The game is still running on the PC.")
 }
 
 pub fn app_did_not_start_text() -> &'static str {
@@ -235,7 +235,7 @@ fn not_started_text(code: i32) -> String {
         "{}\n\n{}",
         tr("The stream could not start."),
         trf(
-            "Check that Nightjar and the PC’s streaming app are up to date (error {}).",
+            "Check that XJAR and the PC’s streaming app are up to date (error {}).",
             &[&format_error_code(code)],
         ),
     )
@@ -309,11 +309,11 @@ pub fn termination_text(code: i32, http_port: u16) -> Option<String> {
             // The renderer's own failure reason is not in this code-only text's reach on
             // desktop (Android reads it from its renderer); the code itself is.
             let other = format_error_code(code);
-            format!("{}\n\n{}", tr("Nightjar couldn’t show the video on this device."), trf("Video display error ({}).", &[&other]))
+            format!("{}\n\n{}", tr("XJAR couldn’t show the video on this device."), trf("Video display error ({}).", &[&other]))
         }
         TerminationTextKey::Decoder => {
             let other = format_error_code(code);
-            format!("{}\n\n{}", tr("Nightjar couldn’t show the video on this device."), trf("Video decoding error ({}).", &[&other]))
+            format!("{}\n\n{}", tr("XJAR couldn’t show the video on this device."), trf("Video decoding error ({}).", &[&other]))
         }
         TerminationTextKey::Unexpected(_) => {
             let other = format_error_code(code);

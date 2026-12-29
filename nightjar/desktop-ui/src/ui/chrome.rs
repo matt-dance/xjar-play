@@ -444,7 +444,7 @@ impl Launcher {
         let quiet = f32::from(u8::from(help) + u8::from(quit));
         let parts = Parts {
             mark: mark + after,
-            name: name_gap + measure(ui, "Nightjar", name_font.clone()),
+            name: name_gap + measure(ui, "XJAR", name_font.clone()),
             words: &words,
             icon: DEST_ICON + icon_gap,
             pads: 2.0 * pad,
@@ -478,7 +478,7 @@ impl Launcher {
             let word = ui
                 .painter()
                 .layout_job(egui::text::LayoutJob::single_section(
-                    "Nightjar".to_owned(),
+                    "XJAR".to_owned(),
                     egui::TextFormat {
                         extra_letter_spacing: -0.3,
                         ..egui::TextFormat::simple(name_font, ink)

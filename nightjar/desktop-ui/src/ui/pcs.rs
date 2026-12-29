@@ -204,13 +204,13 @@ fn replaced(host: &Host) -> bool {
 fn away_advice_words(advice: Advice) -> &'static str {
     match advice {
         Advice::SetUpAtHome => tr(
-            "This device isn’t on this PC’s network, and the PC isn’t set up for playing away from home yet. Once you’re home, open Play away from home for this PC in Nightjar.",
+            "This device isn’t on this PC’s network, and the PC isn’t set up for playing away from home yet. Once you’re home, open Play away from home for this PC in XJAR.",
         ),
         Advice::CheckVpn => tr(
             "This device isn’t on this PC’s network. If you use a VPN such as Tailscale, turn it on here and check that it’s running on the PC.",
         ),
         Advice::TurnOnHere => tr(
-            "This device isn’t on this PC’s network. Turn on Play over the internet in Nightjar’s settings to reach it from here.",
+            "This device isn’t on this PC’s network. Turn on Play over the internet in XJAR’s settings to reach it from here.",
         ),
         Advice::PcSilent => tr(
             "The PC didn’t answer over the internet. It may be off, asleep or without internet. Wake it or have it turned on, then check again.",
@@ -219,7 +219,7 @@ fn away_advice_words(advice: Advice) -> &'static str {
             "No direct connection to the PC is possible from this network. Try another network or a phone’s hotspot, or use a VPN such as Tailscale.",
         ),
         Advice::Looking => tr(
-            "This device isn’t on this PC’s network, so Nightjar is looking for the PC over the internet. This can take a minute or two.",
+            "This device isn’t on this PC’s network, so XJAR is looking for the PC over the internet. This can take a minute or two.",
         ),
     }
 }
@@ -228,22 +228,22 @@ fn away_advice_words(advice: Advice) -> &'static str {
 pub(super) fn away_readiness_words(readiness: Readiness) -> &'static str {
     match readiness {
         Readiness::Ready => tr(
-            "Ready to play away from home: Nightjar reaches this PC over the internet by itself while the PC is on. Try it once from another network before you need it.",
+            "Ready to play away from home: XJAR reaches this PC over the internet by itself while the PC is on. Try it once from another network before you need it.",
         ),
         Readiness::TurnOnHere => tr(
-            "This PC can be reached over the internet, but that’s off on this device. Turn on Play over the internet in Nightjar’s settings.",
+            "This PC can be reached over the internet, but that’s off on this device. Turn on Play over the internet in XJAR’s settings.",
         ),
         Readiness::TurnOnPc => tr(
-            "One step is left on the PC: turn on Play over the internet in its web UI, under Settings › Network, and restart its streaming app. Then open Nightjar once at home.",
+            "One step is left on the PC: turn on Play over the internet in its web UI, under Settings › Network, and restart its streaming app. Then open XJAR once at home.",
         ),
         Readiness::ConnectAtHome => tr(
-            "Almost ready: open Nightjar once on your home network while the PC is on. After that, this device can reach the PC from other networks.",
+            "Almost ready: open XJAR once on your home network while the PC is on. After that, this device can reach the PC from other networks.",
         ),
         Readiness::NotOffered => tr(
             "This PC’s streaming app doesn’t offer Play over the internet. To play away from home, use a VPN such as Tailscale on the PC and on this device.",
         ),
         Readiness::AddressChosen => tr(
-            "Not ready yet: Nightjar only tries the address you chose for this PC, and that one works only at home. Set Connection address to Automatic.",
+            "Not ready yet: XJAR only tries the address you chose for this PC, and that one works only at home. Set Connection address to Automatic.",
         ),
     }
 }

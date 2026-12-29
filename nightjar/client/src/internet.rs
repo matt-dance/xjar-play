@@ -115,7 +115,7 @@ pub(crate) fn test_lock_enabled(on: bool) -> TestEnabledGuard {
 
 const NOT_IN_TIME: &str = "the PC did not answer in time";
 const SILENT_ON_THE_PATH: &str = "the PC did not answer over the direct path";
-const INTERNET_PLAY_OFF: &str = "Play over the internet is off in Nightjar's settings";
+const INTERNET_PLAY_OFF: &str = "Play over the internet is off in XJAR's settings";
 const STILL_LOOKING: &str = "still looking for the PC";
 const NOT_TRIED_YET: &str = "not tried yet";
 
@@ -591,7 +591,7 @@ pub fn unreachable(reply: &InternetPlay, tried: Tried, punched: Option<String>) 
     let punched = match punched {
         Some(reason) => Outcome::Failed(reason),
         None if !enabled() => {
-            Outcome::Failed("Play over the internet is off in Nightjar's settings".into())
+            Outcome::Failed("Play over the internet is off in XJAR's settings".into())
         }
         None if !reply.enabled => Outcome::Failed("Play over the internet is off on the PC".into()),
         None if reply.secret.is_some() => Outcome::Failed(NOT_TRIED_YET.into()),

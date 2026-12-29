@@ -1102,7 +1102,7 @@ impl Store {
             Ok(Some(file)) => {
                 if file.version > HOTKEYS_VERSION {
                     eprintln!(
-                        "nightjar: {} is from a newer Nightjar (version {}); reading the entries this one knows",
+                        "nightjar: {} is from a newer XJAR (version {}); reading the entries this one knows",
                         path.display(),
                         file.version
                     );
@@ -1717,7 +1717,7 @@ mod tests {
             .unwrap();
         assert!(
             read_text(&path).is_err(),
-            "one that keeps it does not hang Nightjar"
+            "one that keeps it does not hang XJAR"
         );
         drop(held);
         assert_eq!(read_text(&path).unwrap(), "text");
