@@ -12,7 +12,7 @@
   - **Zero-copy D3D11VA decode** (`xbox/video_decoder.cpp`): H.264, HEVC (8-bit & 10-bit P010), and hardware AV1 probe on Xbox Series X|S via FFmpeg + `9900-check-d3derr-wasstilldrawing.patch`.
   - **Pure D3D11 HDR10 + VRR + Upscaling renderer** (`xbox/renderer.cpp`, `xbox/egui_painter.cpp`): DXGI Flip Discard + `DXGI_PRESENT_ALLOW_TEARING` VRR, native `R10G10B10A2_UNORM` BT.2020 PQ HDR10 swapchain, Nightjar's `direct.hlsl` (with native Xbox PQ passthrough and HDR-to-SDR tone mapping) and `upscale.hlsl` (**FSR1 EASU+RCAS** and **SGSR1**), and a direct-to-PQ `egui` painter with zero Direct2D/DirectWrite overhead.
   - **Low-latency Audio** (`xbox/audio_output.cpp`): XAudio2 + `libopus` multistream decoding (Stereo, 5.1, 7.1) with packet loss concealment.
-  - **250 Hz Multi-Controller Input** (`xbox/main.cpp`): Dedicated high-resolution waitable timer thread polling up to 4 Xbox gamepads via `Windows.Gaming.Input` with main motor + impulse trigger rumble, `View + Menu` Control Center chord, USB keyboard & mouse passthrough, and native Xbox on-screen keyboard (`CoreTextEditContext` / `InputPane`).
+  - **250 Hz Multi-Controller Input** (`xbox/main.cpp`): Dedicated high-resolution waitable timer thread polling up to 4 Xbox gamepads via `Windows.Gaming.Input` with main motor + impulse trigger rumble, hold `View + Menu` (2 seconds) Control Center chord, USB keyboard & mouse passthrough, and native Xbox on-screen keyboard (`CoreTextEditContext` / `InputPane`).
   - **HDMI 4K / 120 Hz / HDR10 Mode Switching** (`xbox/console.cpp`) and automatic D3D11 device-lost recovery.
 
 ## Building

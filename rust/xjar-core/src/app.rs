@@ -38,7 +38,7 @@ use crate::ffi_types::{
     XjarDisplayInfo, XjarFrame,
 };
 use crate::mdns::{DiscoveredHost, MdnsBrowser};
-use crate::stream::{RunningStream, StreamEvent, StreamLaunchArgs, spawn_launch};
+use crate::stream::{RunningStream, StreamEvent, StreamLaunchArgs, codec_name, spawn_launch};
 
 const MAX_COVER_TEXTURES: usize = 48;
 const MAX_WIDE_TEXTURES: usize = 4;
@@ -86,7 +86,15 @@ pub struct XjarApp {
     running: Arc<Mutex<Option<RunningStream>>>,
     streaming_flag: Arc<AtomicBool>,
     wants_game_input_flag: Arc<AtomicBool>,
+    stream_hdr_flag: AtomicBool,
+    stream_tearing_flag: AtomicBool,
+    stream_fast_refresh_flag: AtomicBool,
     control_center_open: bool,
+    focus_control_center: bool,
+    chord_hold_progress: f32,
+    focus_recover_budget: u8,
+    last_focus_ctx: (Screen, bool, usize),
+    last_stats_log_secs: f64,
     osk_open: bool,
     last_text_focus: Option<egui::Id>,
     art_frame: u64,
@@ -112,6 +120,8 @@ impl XjarApp {
         let ui_display = to_ui_display(&display);
         let mut launcher = Launcher::new(settings, profiles, shortcuts, ui_display);
         launcher.tv = true;
+        launcher.identity_ready = true;
+        launcher.hdr_display = display.supports_hdr;
         launcher.input_source = InputSource::Pad(Style::Xbox);
         launcher.client_commands = false;
         launcher.game_shortcuts = false;
@@ -147,6 +157,10 @@ impl XjarApp {
             }))
         };
 
+        let mut model = UiHosts::without_discovery(Vec::new(), Arc::new(|| {}));
+        model.discovering = true;
+        let initial_screen = launcher.screen;
+
         let mut app = Self {
             platform,
             store,
@@ -155,7 +169,7 @@ impl XjarApp {
             egui: egui_ctx,
             launcher,
             packer: FramePacker::default(),
-            model: UiHosts::without_discovery(Vec::new(), Arc::new(|| {})),
+            model,
             uuid_to_id: HashMap::new(),
             next_host_id: 1,
             pads_view: PadsView::default(),
@@ -167,7 +181,15 @@ impl XjarApp {
             running: Arc::new(Mutex::new(None)),
             streaming_flag: Arc::new(AtomicBool::new(false)),
             wants_game_input_flag: Arc::new(AtomicBool::new(false)),
+            stream_hdr_flag: AtomicBool::new(false),
+            stream_tearing_flag: AtomicBool::new(false),
+            stream_fast_refresh_flag: AtomicBool::new(false),
             control_center_open: false,
+            focus_control_center: false,
+            chord_hold_progress: 0.0,
+            focus_recover_budget: 2,
+            last_focus_ctx: (initial_screen, false, 0),
+            last_stats_log_secs: 0.0,
             osk_open: false,
             last_text_focus: None,
             art_frame: 0,
@@ -182,6 +204,7 @@ impl XjarApp {
     pub fn set_display(&mut self, display: XjarDisplayInfo) {
         self.display = display;
         self.launcher.tearing_supported = display.supports_vrr;
+        self.launcher.hdr_display = display.supports_hdr;
         self.launcher.display = to_ui_display(&display);
     }
 
@@ -194,26 +217,12 @@ impl XjarApp {
     }
 
     pub fn push_nav_key(&mut self, nav_key: u32, pressed: bool, repeat: bool) {
+        if !pressed {
+            return;
+        }
         self.launcher.input_source = InputSource::Pad(Style::Xbox);
         self.launcher.pad_pressed = true;
-        let key = match nav_key {
-            XJAR_NAV_UP => Some(Key::ArrowUp),
-            XJAR_NAV_DOWN => Some(Key::ArrowDown),
-            XJAR_NAV_LEFT => Some(Key::ArrowLeft),
-            XJAR_NAV_RIGHT => Some(Key::ArrowRight),
-            XJAR_NAV_CONFIRM => Some(Key::Enter),
-            XJAR_NAV_BACK => Some(Key::Escape),
-            XJAR_NAV_X => Some(Key::F),
-            XJAR_NAV_Y => Some(Key::Space),
-            XJAR_NAV_LB => Some(Key::PageUp),
-            XJAR_NAV_RB => Some(Key::PageDown),
-            XJAR_NAV_MENU => Some(Key::F2),
-            XJAR_NAV_VIEW => Some(Key::Tab),
-            XJAR_NAV_BACKSPACE => Some(Key::Backspace),
-            XJAR_NAV_DELETE => Some(Key::Delete),
-            _ => None,
-        };
-        if pressed && !repeat {
+        if !repeat {
             match nav_key {
                 XJAR_NAV_UP | XJAR_NAV_DOWN | XJAR_NAV_LEFT | XJAR_NAV_RIGHT => {
                     self.play_ui_sound(XJAR_SOUND_FOCUS_MOVE);
@@ -224,14 +233,90 @@ impl XjarApp {
                 _ => {}
             }
         }
-        if let Some(k) = key {
+
+        let streaming = self.is_streaming();
+        if !streaming && self.connecting.is_none() {
+            if matches!(nav_key, XJAR_NAV_LB | XJAR_NAV_RB) {
+                let mut cmds = Vec::new();
+                self.launcher
+                    .step_destination(&self.egui, nav_key == XJAR_NAV_RB, &mut cmds);
+                for cmd in cmds {
+                    self.handle_command(cmd);
+                }
+                return;
+            }
+            if nav_key == XJAR_NAV_MENU
+                && matches!(self.launcher.dialog, Dialog::None)
+                && !egui::Popup::is_any_open(&self.egui)
+            {
+                self.launcher.open_settings();
+                return;
+            }
+        }
+
+        let key = match nav_key {
+            XJAR_NAV_UP => Some(Key::ArrowUp),
+            XJAR_NAV_DOWN => Some(Key::ArrowDown),
+            XJAR_NAV_LEFT => Some(Key::ArrowLeft),
+            XJAR_NAV_RIGHT => Some(Key::ArrowRight),
+            XJAR_NAV_CONFIRM => Some(Key::Enter),
+            XJAR_NAV_BACK => Some(Key::Escape),
+            XJAR_NAV_X => Some(Key::F),
+            XJAR_NAV_Y | XJAR_NAV_MENU => Some(Key::F2),
+            XJAR_NAV_LB => Some(Key::PageUp),
+            XJAR_NAV_RB => Some(Key::PageDown),
+            XJAR_NAV_VIEW => Some(Key::Tab),
+            XJAR_NAV_BACKSPACE => Some(Key::Backspace),
+            XJAR_NAV_DELETE => Some(Key::Delete),
+            _ => None,
+        };
+        let Some(k) = key else {
+            return;
+        };
+
+        if streaming {
+            if self.control_center_open {
+                if nav_key == XJAR_NAV_BACK {
+                    self.control_center_open = false;
+                    self.update_input_flags();
+                    return;
+                }
+                let lost = matches!(
+                    k,
+                    Key::ArrowUp | Key::ArrowDown | Key::ArrowLeft | Key::ArrowRight | Key::Enter
+                ) && self.egui.memory(|m| m.focused().is_none())
+                    && !egui::Popup::is_any_open(&self.egui);
+                if lost {
+                    self.focus_control_center = true;
+                    self.egui.request_repaint();
+                    self.pending_input
+                        .extend(nightjar_desktop_ui::gui::tap(Key::Tab));
+                } else if repeat {
+                    self.pending_input.push(Event::Key {
+                        key: k,
+                        physical_key: Some(k),
+                        pressed: true,
+                        repeat: true,
+                        modifiers: Modifiers::NONE,
+                    });
+                } else {
+                    self.pending_input.extend(nightjar_desktop_ui::gui::tap(k));
+                }
+            }
+            return;
+        }
+
+        if repeat {
             self.pending_input.push(Event::Key {
                 key: k,
                 physical_key: Some(k),
-                pressed,
-                repeat,
+                pressed: true,
+                repeat: true,
                 modifiers: Modifiers::NONE,
             });
+        } else {
+            let events = self.launcher.controller_key(&self.egui, k);
+            self.pending_input.extend(events);
         }
     }
 
@@ -271,9 +356,21 @@ impl XjarApp {
     pub fn toggle_control_center(&mut self) {
         if self.is_streaming() {
             self.control_center_open = !self.control_center_open;
+            if self.control_center_open {
+                self.focus_control_center = true;
+                self.chord_hold_progress = 0.0;
+            }
             self.update_input_flags();
             self.play_ui_sound(XJAR_SOUND_QUICK_MENU);
         }
+    }
+
+    pub fn set_chord_hold_progress(&mut self, progress: f32) {
+        self.chord_hold_progress = if progress.is_finite() {
+            progress.clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
     }
 
     pub fn push_gamepad(
@@ -377,9 +474,15 @@ impl XjarApp {
         let logical_h = (screen_height.max(1) as f32) / ppp;
 
         let streaming = self.is_streaming();
-        let draw_overlay = !streaming || self.control_center_open || self.launcher.settings.overlay;
+        if streaming {
+            self.log_stream_stats_if_due(now_secs);
+        }
+        let draw_overlay = !streaming
+            || self.control_center_open
+            || self.launcher.settings.overlay
+            || self.chord_hold_progress > 0.0;
 
-        // Zero-egui fast path during clean streaming when neither HUD nor Control Center is visible.
+        // Zero-egui fast path during clean streaming when neither HUD, hold hint, nor Control Center is visible.
         if streaming && !draw_overlay {
             *out = self.base_frame_meta(Duration::from_millis(16));
             return;
@@ -453,7 +556,7 @@ impl XjarApp {
             self.handle_command(cmd);
         }
 
-        // Track cover art usage and enforce Xbox VRAM cap.
+        // Track cover art usage, enforce Xbox VRAM cap, and guarantee initial/post-transition focus.
         if !self.is_streaming() {
             self.art_frame += 1;
             for tex in nightjar_desktop_ui::hosts_model::covers_noted(&self.egui) {
@@ -461,6 +564,32 @@ impl XjarApp {
             }
             self.evict_covers();
             self.request_missing_covers();
+
+            let ctx_key = (
+                self.launcher.screen,
+                !matches!(self.launcher.dialog, Dialog::None),
+                self.model.list.len(),
+            );
+            let has_focus = self.egui.memory(|m| m.focused().is_some());
+            if ctx_key != self.last_focus_ctx || has_focus {
+                self.last_focus_ctx = ctx_key;
+                self.focus_recover_budget = 2;
+            }
+            if !self.osk_open
+                && !egui::Popup::is_any_open(&self.egui)
+                && self.launcher.screen != Screen::HdrCalibration
+                && !has_focus
+                && self.focus_recover_budget > 0
+            {
+                self.focus_recover_budget -= 1;
+                if matches!(self.launcher.dialog, Dialog::None) && self.focus_recover_budget == 1 {
+                    self.launcher.refocus();
+                } else {
+                    self.pending_input
+                        .extend(nightjar_desktop_ui::gui::tap(Key::Tab));
+                }
+                self.egui.request_repaint();
+            }
         }
 
         let delay = full_output
@@ -475,14 +604,46 @@ impl XjarApp {
             .pack(&mut full_output.textures_delta, &primitives, ppp, out);
     }
 
+    fn log_stream_stats_if_due(&mut self, now_secs: f64) {
+        if now_secs - self.last_stats_log_secs < 10.0 {
+            return;
+        }
+        self.last_stats_log_secs = now_secs;
+        let line = self.running.lock().ok().and_then(|g| {
+            g.as_ref().map(|s| {
+                let st = s.session.stats();
+                let rtt_ms = st.rtt.map_or(0.0, |(rtt, _)| rtt.as_secs_f32() * 1000.0);
+                let render_ms = s.render_us.load(Ordering::Relaxed) as f32 / 1000.0;
+                let cname = codec_name(s.codec.load(Ordering::Relaxed));
+                format!(
+                    "STREAM stats codec={cname} {}x{}@{} bitrate={}kbps rtt={:.1}ms render={:.1}ms drops={} dec_drops={} q_ovf={} fec_rec={} need_idr={} rx_pkts={}",
+                    s.width,
+                    s.height,
+                    s.fps,
+                    s.bitrate_kbps,
+                    rtt_ms,
+                    render_ms,
+                    st.video.frame_drops,
+                    st.video.decoder_drops,
+                    st.decode_queue_overflows,
+                    st.video.packets_recovered,
+                    st.frames_need_idr,
+                    st.video.packets_received
+                )
+            })
+        });
+        if let Some(msg) = line {
+            self.platform.log(0, &msg);
+        }
+    }
+
     fn base_frame_meta(&self, repaint_delay: Duration) -> XjarFrame {
         let streaming = self.is_streaming();
-        let (hdr, vrr) = self
-            .running
-            .lock()
-            .ok()
-            .and_then(|g| g.as_ref().map(|s| (s.hdr, s.vrr)))
-            .unwrap_or((false, false));
+        let hdr = streaming && self.stream_hdr_flag.load(Ordering::Relaxed);
+        let tearing = streaming && self.stream_tearing_flag.load(Ordering::Relaxed);
+        let fast_refresh = streaming && self.stream_fast_refresh_flag.load(Ordering::Relaxed);
+        let interactive_overlay =
+            streaming && (self.control_center_open || self.chord_hold_progress > 0.0);
         let upscaler = match self.launcher.settings.upscaling {
             Upscaling::Fsr1 => XJAR_UPSCALE_FSR1,
             Upscaling::Sgsr1 => XJAR_UPSCALE_SGSR1,
@@ -502,7 +663,9 @@ impl XjarApp {
             streaming,
             streaming_input: self.wants_game_input(),
             hdr_requested: hdr,
-            vrr_requested: vrr,
+            vrr_requested: tearing,
+            fast_refresh_requested: fast_refresh,
+            interactive_overlay,
             upscaler,
             upscale_sharpness: (self.launcher.settings.upscale_sharpness as f32) / 100.0,
             repaint_after_ms: repaint_ms,
@@ -522,8 +685,9 @@ impl XjarApp {
                 let st = s.session.stats();
                 let rtt_ms = st.rtt.map_or(0.0, |(rtt, _)| rtt.as_secs_f32() * 1000.0);
                 let render_ms = s.render_us.load(Ordering::Relaxed) as f32 / 1000.0;
+                let cname = codec_name(s.codec.load(Ordering::Relaxed));
                 format!(
-                    "{}×{} @ {} Hz {} | RTT {:.1} ms | Render {:.1} ms | Drops {}",
+                    "{cname} {}×{} @ {} Hz {} | {:.0} Mbps | RTT {:.1} ms | Render {:.1} ms | Drops {}",
                     s.width,
                     s.height,
                     s.fps,
@@ -532,6 +696,7 @@ impl XjarApp {
                     } else {
                         "SDR"
                     },
+                    s.bitrate_kbps as f32 / 1000.0,
                     rtt_ms,
                     render_ms,
                     st.video.frame_drops
@@ -559,6 +724,49 @@ impl XjarApp {
                 });
         }
 
+        if self.chord_hold_progress > 0.0 && !self.control_center_open {
+            let p = self.chord_hold_progress.clamp(0.0, 1.0);
+            egui::Area::new(egui::Id::unique("xjar_chord_hold_hint"))
+                .anchor(egui::Align2::CENTER_TOP, Vec2::new(0.0, 36.0))
+                .show(ui.ctx(), |ui| {
+                    egui::Frame::new()
+                        .fill(egui::Color32::from_rgba_unmultiplied(11, 15, 26, 224))
+                        .stroke(egui::Stroke::new(
+                            1.0,
+                            egui::Color32::from_rgba_unmultiplied(120, 145, 190, 90),
+                        ))
+                        .corner_radius(10.0)
+                        .inner_margin(egui::Margin::symmetric(18, 10))
+                        .show(ui, |ui| {
+                            ui.vertical_centered(|ui| {
+                                ui.label(
+                                    egui::RichText::new("Hold View + Menu for Stream Menu")
+                                        .size(15.0)
+                                        .color(egui::Color32::from_rgb(228, 236, 248)),
+                                );
+                                ui.add_space(6.0);
+                                let bar_size = Vec2::new(220.0, 6.0);
+                                let (rect, _) =
+                                    ui.allocate_exact_size(bar_size, egui::Sense::hover());
+                                ui.painter().rect_filled(
+                                    rect,
+                                    3.0,
+                                    egui::Color32::from_rgba_unmultiplied(255, 255, 255, 40),
+                                );
+                                let fill_rect = Rect::from_min_size(
+                                    rect.min,
+                                    Vec2::new(rect.width() * p, rect.height()),
+                                );
+                                ui.painter().rect_filled(
+                                    fill_rect,
+                                    3.0,
+                                    egui::Color32::from_rgb(224, 62, 92),
+                                );
+                            });
+                        });
+                });
+        }
+
         if self.control_center_open {
             egui::Area::new(egui::Id::unique("xjar_control_center"))
                 .anchor(egui::Align2::RIGHT_CENTER, Vec2::new(-64.0, 0.0))
@@ -579,7 +787,11 @@ impl XjarApp {
                                 ui.label(egui::RichText::new(line).size(14.0));
                             }
                             ui.add_space(14.0);
-                            if ui.button("Return to Game").clicked() {
+                            let return_btn = ui.button("Return to Game");
+                            if std::mem::take(&mut self.focus_control_center) {
+                                return_btn.request_focus();
+                            }
+                            if return_btn.clicked() {
                                 *resume = true;
                             }
                             ui.add_space(8.0);
@@ -598,6 +810,12 @@ impl XjarApp {
                             if ui.button("Quit Game on PC").clicked() {
                                 *quit_game = true;
                             }
+                            ui.add_space(10.0);
+                            ui.label(
+                                egui::RichText::new("Hold View + Menu (2s) or press B to close")
+                                    .size(12.0)
+                                    .color(egui::Color32::from_rgb(160, 175, 200)),
+                            );
                         });
                 });
         }
@@ -706,11 +924,21 @@ impl XjarApp {
                         self.connecting = None;
                         self.drop_all_covers();
                         self.manager.set_polling_paused(true);
+                        let hdr = running.hdr;
+                        let low_latency = self.launcher.settings.vrr || !self.launcher.settings.vsync;
+                        let tearing = low_latency && self.display.supports_vrr;
+                        let fast_refresh = self.display.supports_120hz && low_latency;
+                        self.stream_hdr_flag.store(hdr, Ordering::Relaxed);
+                        self.stream_tearing_flag.store(tearing, Ordering::Relaxed);
+                        self.stream_fast_refresh_flag
+                            .store(fast_refresh, Ordering::Relaxed);
                         if let Ok(mut guard) = self.running.lock() {
                             *guard = Some(*running);
                         }
                         self.streaming_flag.store(true, Ordering::Release);
                         self.control_center_open = false;
+                        self.chord_hold_progress = 0.0;
+                        self.last_stats_log_secs = self.last_time;
                         self.update_input_flags();
                         self.play_ui_sound(XJAR_SOUND_LAUNCH_GAME);
                     }
@@ -1060,7 +1288,11 @@ impl XjarApp {
 
     fn stop_active_stream(&mut self) {
         self.streaming_flag.store(false, Ordering::Release);
+        self.stream_hdr_flag.store(false, Ordering::Relaxed);
+        self.stream_tearing_flag.store(false, Ordering::Relaxed);
+        self.stream_fast_refresh_flag.store(false, Ordering::Relaxed);
         self.control_center_open = false;
+        self.chord_hold_progress = 0.0;
         self.update_input_flags();
         if let Ok(mut guard) = self.running.lock()
             && let Some(stream) = guard.take()
@@ -1069,6 +1301,8 @@ impl XjarApp {
         }
         self.platform
             .request_display_mode(0, 0, 0, false, false);
+        self.launcher.refocus();
+        self.focus_recover_budget = 2;
         self.manager.set_polling_paused(false);
     }
 
@@ -1291,4 +1525,79 @@ fn generate_pin() -> String {
     let n = (nightjar_core::session::now_us() ^ (Instant::now().elapsed().as_nanos() as u64))
         % 10_000;
     format!("{n:04}")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ffi_types::XjarCallbacks;
+
+    fn make_test_app(name: &str) -> (XjarApp, PathBuf) {
+        let dir = std::env::temp_dir().join(format!("xjar-app-test-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let disp = XjarDisplayInfo {
+            width: 1920,
+            height: 1080,
+            refresh_hz: 60,
+            supports_vrr: true,
+            supports_120hz: true,
+            ..Default::default()
+        };
+        let app = XjarApp::new(dir.clone(), disp, Platform::new(XjarCallbacks::default()));
+        (app, dir)
+    }
+
+    #[test]
+    fn startup_focuses_first_widget_without_tab() {
+        let (mut app, dir) = make_test_app("startup-focus");
+        let mut frame = XjarFrame::default();
+        app.tick(1920, 1080, 1.5, 0.016, &mut frame);
+        app.tick(1920, 1080, 1.5, 0.032, &mut frame);
+        let first_focus = app.egui.memory(|m| m.focused());
+        assert!(
+            first_focus.is_some(),
+            "expected first widget to receive focus on startup without View/Tab"
+        );
+        // D-pad navigation should immediately move focus without needing Tab first.
+        app.push_nav_key(XJAR_NAV_RIGHT, true, false);
+        app.push_nav_key(XJAR_NAV_RIGHT, false, false);
+        app.tick(1920, 1080, 1.5, 0.048, &mut frame);
+        assert!(app.egui.memory(|m| m.focused()).is_some());
+        drop(app);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn chord_hold_progress_activates_overlay_only_while_holding() {
+        let (mut app, dir) = make_test_app("chord-hold");
+        app.streaming_flag.store(true, Ordering::Release);
+        app.launcher.settings.overlay = false;
+        app.control_center_open = false;
+
+        let mut frame = XjarFrame::default();
+        app.set_chord_hold_progress(0.0);
+        app.tick(1920, 1080, 1.5, 1.0, &mut frame);
+        assert_eq!(frame.mesh_count, 0, "expected zero-egui fast path when idle");
+        assert!(!frame.interactive_overlay);
+
+        app.set_chord_hold_progress(0.5);
+        app.tick(1920, 1080, 1.5, 1.1, &mut frame);
+        assert!(frame.interactive_overlay);
+        // egui anchored Areas run a sizing pass on their first appearance before emitting meshes.
+        app.tick(1920, 1080, 1.5, 1.116, &mut frame);
+        assert!(
+            frame.mesh_count > 0,
+            "expected hold hint pill meshes while chord is held"
+        );
+        assert!(frame.interactive_overlay);
+
+        app.set_chord_hold_progress(0.0);
+        app.tick(1920, 1080, 1.5, 1.2, &mut frame);
+        assert_eq!(frame.mesh_count, 0, "expected fast path once chord released");
+        assert!(!frame.interactive_overlay);
+
+        app.streaming_flag.store(false, Ordering::Release);
+        drop(app);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

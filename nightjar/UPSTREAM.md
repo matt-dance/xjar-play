@@ -22,7 +22,8 @@ To link cleanly against `WindowsApp.lib` (`onecoreuap`) with zero desktop Win32 
 5. **`nightjar/desktop-config/Cargo.toml`, `build.rs`, `src/config/store.rs`, `src/lib.rs`**
    - Gated `directories` (`shell32.dll` `SHGetKnownFolderPath`) off `target_vendor = "uwp"`.
    - Updated `build.rs` to fall back to `XJAR_VERSION` / `"0.1.0-xjar"` when upstream Android `../../app/build.gradle` is absent.
-6. **`nightjar/desktop-ui/Cargo.toml` & `src/ui/settings/tv.rs`**
+6. **`nightjar/desktop-ui/Cargo.toml`, `src/ui/settings/tv.rs`, & `src/ui.rs`**
    - Added `xbox-tv` feature flag and `XBOX_HIDDEN` settings profile that keeps VRR, HDR10, FSR1/SGSR1 upscaling, 120 Hz pacing, UI sounds, 5.1/7.1 surround, and performance overlays visible while hiding desktop-only rows.
+   - Enabled `keep_tv_focus` and `gui::tv_focus` in `src/ui.rs` when `self.tv` is true on `target_vendor = "uwp"` or `feature = "xbox-tv"`.
 7. **`xbox/shaders/direct.hlsl`**
    - Added `flag(10)` native HDR10 PQ BT.2020 passthrough for Xbox's `DXGI_FORMAT_R10G10B10A2_UNORM` + `DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020` swapchain.

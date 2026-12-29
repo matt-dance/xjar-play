@@ -732,7 +732,9 @@ impl Launcher {
         // goes back at once to the page's item it was last on (what opened the list or menu); with
         // that gone, a press puts it on the page's or dialog's first item, and does only that (a
         // controller's first press does the same, `controller_key`).
-        if cfg!(target_os = "tvos") {
+        if cfg!(target_os = "tvos")
+            || (self.tv && cfg!(any(target_vendor = "uwp", feature = "xbox-tv")))
+        {
             self.keep_tv_focus(&ctx, focus_before);
         }
         if self.screen == Screen::HdrCalibration {
@@ -1107,7 +1109,8 @@ impl Launcher {
             && !self.controller_test.running();
         // An Apple TV moves focus by row and column, past what egui's cone reaches. Menus,
         // dialogs, the numpad and open lists keep their own keys.
-        if cfg!(target_os = "tvos")
+        if (cfg!(target_os = "tvos")
+            || (self.tv && cfg!(any(target_vendor = "uwp", feature = "xbox-tv"))))
             && !self.panel_is_up(&view)
             && !egui::Popup::is_any_open(&ctx)
             && self.library_popover.is_none()

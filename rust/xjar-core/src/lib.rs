@@ -119,6 +119,13 @@ pub unsafe extern "C" fn xjar_toggle_control_center(engine: *mut XjarEngine) {
 }
 
 #[unsafe(no_mangle)]
+pub unsafe extern "C" fn xjar_set_chord_hold_progress(engine: *mut XjarEngine, progress: f32) {
+    if !engine.is_null() {
+        unsafe { (*engine).inner.set_chord_hold_progress(progress) };
+    }
+}
+
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn xjar_push_gamepad(
     engine: *mut XjarEngine,
     slot: u8,

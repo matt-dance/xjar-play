@@ -272,8 +272,13 @@ struct View : implements<View, IFrameworkViewSource, IFrameworkView> {
             closed_ = true;
         });
         window.Activated([this](auto&&, const WindowActivatedEventArgs& args) {
-            const bool active = args.WindowActivationState() != CoreWindowActivationState::Deactivated;
+            const auto state = args.WindowActivationState();
+            const bool active = state != CoreWindowActivationState::Deactivated;
             windowActive_.store(active, std::memory_order_release);
+            char note[96];
+            std::snprintf(note, sizeof(note), "APP window activated=%d state=%d",
+                active ? 1 : 0, static_cast<int>(state));
+            xjar::logNote(note);
             if (!active) keyboard_.hide();
         });
         window.KeyDown([this](CoreWindow const& w, KeyEventArgs const& args) {
@@ -629,27 +634,89 @@ private:
             else if (kev.cancelled) xjar_osk_closed(engine_, false);
         }
 
-        // Poll controller 0 on UI thread for navigation & View+Menu quick-menu chord.
+        // Poll connected controllers on UI thread (cached to avoid 250 Hz WinRT enumeration).
         xjar::phase = "navigation";
         const bool focused = windowActive_.load(std::memory_order_acquire);
-        PadSample pad0{};
-        if (focused) {
+        if (focused && (now >= uiPadsRefreshAt_ || !uiHasPad_)) {
             try {
                 const auto pads = Gamepad::Gamepads();
-                if (pads.Size() > 0) pad0 = readReading(pads.GetAt(0));
-            } catch (const hresult_error&) {}
+                const std::uint32_t count = std::min<std::uint32_t>(pads.Size(), 4u);
+                uiHasPad_ = false;
+                for (std::uint32_t i = 0; i < 4; ++i) {
+                    uiPads_[i] = i < count ? pads.GetAt(i) : Gamepad{nullptr};
+                    if (uiPads_[i]) uiHasPad_ = true;
+                }
+            } catch (const hresult_error&) {
+                uiPads_ = {nullptr, nullptr, nullptr, nullptr};
+                uiHasPad_ = false;
+            }
+            uiPadsRefreshAt_ = now + 500'000ULL;
         }
 
-        const bool chordDown = pad0.connected && ((pad0.buttons & xjar::pad::kChord) == xjar::pad::kChord);
-        if (chordDown && !chordWasDown_ && xjar_is_streaming(engine_)) {
-            xjar_toggle_control_center(engine_);
+        PadSample pad0{};
+        PadSample navPad{};
+        if (focused) {
+            for (std::uint32_t i = 0; i < 4; ++i) {
+                if (!uiPads_[i]) continue;
+                try {
+                    const auto s = readReading(uiPads_[i]);
+                    if (i == 0) pad0 = s;
+                    if (!navPad.connected) {
+                        navPad = s;
+                    } else {
+                        navPad.buttons |= s.buttons;
+                        if (std::abs(s.lx) > std::abs(navPad.lx)) navPad.lx = s.lx;
+                        if (std::abs(s.ly) > std::abs(navPad.ly)) navPad.ly = s.ly;
+                    }
+                } catch (const hresult_error&) {
+                    uiPads_[i] = nullptr;
+                    uiPadsRefreshAt_ = 0;
+                }
+            }
+        }
+
+        // Require holding View + Menu together for 2 seconds to toggle the Stream Control Center.
+        constexpr std::uint64_t kChordHoldUs = 2'000'000ULL;
+        constexpr std::uint64_t kChordHintDelayUs = 250'000ULL;
+        const bool chordDown = focused && streaming_ && navPad.connected &&
+            ((navPad.buttons & xjar::pad::kChord) == xjar::pad::kChord);
+        if (chordDown) {
+            if (!chordWasDown_) {
+                chordSinceUs_ = now;
+                chordFired_ = false;
+            }
+            const auto elapsed = now >= chordSinceUs_ ? (now - chordSinceUs_) : 0ULL;
+            if (!chordFired_) {
+                if (elapsed >= kChordHoldUs) {
+                    chordFired_ = true;
+                    if (lastChordProgress_ != 0.0f) {
+                        xjar_set_chord_hold_progress(engine_, 0.0f);
+                        lastChordProgress_ = 0.0f;
+                    }
+                    if (xjar_is_streaming(engine_)) {
+                        xjar_toggle_control_center(engine_);
+                    }
+                } else if (elapsed >= kChordHintDelayUs) {
+                    const float progress = std::clamp(
+                        static_cast<float>(elapsed) / static_cast<float>(kChordHoldUs), 0.0f, 1.0f);
+                    xjar_set_chord_hold_progress(engine_, progress);
+                    lastChordProgress_ = progress;
+                }
+            }
+        } else {
+            chordSinceUs_ = 0;
+            chordFired_ = false;
+            if (lastChordProgress_ != 0.0f) {
+                xjar_set_chord_hold_progress(engine_, 0.0f);
+                lastChordProgress_ = 0.0f;
+            }
         }
         chordWasDown_ = chordDown;
 
         const bool wantGame = focused && xjar_wants_game_input(engine_);
         setGameInputGate(wantGame, pad0.buttons);
         if (focused && !wantGame && !keyboard_.visible()) {
-            uiNav_.update(engine_, pad0, now);
+            uiNav_.update(engine_, navPad, now);
         } else {
             uiNav_.reset();
         }
@@ -669,10 +736,14 @@ private:
         const bool started = streaming && !streaming_;
         if (streaming != streaming_) {
             noteMemory(started ? "game shown" : "game left");
-            if (streaming) requestExtendedExecution();
-            else {
+            if (streaming) {
+                requestExtendedExecution();
+                xjar::raiseThreadPriority(1);
+            } else {
+                xjar::raiseThreadPriority(0);
                 releaseExtendedExecution();
                 hdrSignal_ = false;
+                hadOverlayMeshes_ = false;
             }
         }
         streaming_ = streaming;
@@ -684,7 +755,7 @@ private:
             reqMode = requestedDisplay_;
         }
         const int targetFps = !streaming ? 0
-            : (displayInfo_.supports_120hz && frame.vrr_requested
+            : (frame.fast_refresh_requested
                 ? std::max(120, std::get<0>(reqMode))
                 : std::get<0>(reqMode));
         const int targetH = streaming ? std::get<1>(reqMode) : 0;
@@ -700,14 +771,22 @@ private:
             matchDisplay(std::get<0>(mode), std::get<1>(mode), std::get<2>(mode));
         }
 
-        // Skip redundant redraws during clean streaming when no new frame and no overlay meshes.
-        if (streaming && !started && !decoder_->hasFrame() && frame.mesh_count == 0 &&
-            now < drawnAt_ + 500'000ULL) {
-            return;
+        // Skip redundant redraws during streaming when no new decoded frame arrived.
+        if (streaming && !started && !decoder_->hasFrame()) {
+            if (frame.mesh_count == 0 && !hadOverlayMeshes_ && now < drawnAt_ + 500'000ULL) {
+                return;
+            }
+            if (frame.mesh_count > 0 && !frame.interactive_overlay && now < drawnAt_ + 250'000ULL) {
+                return;
+            }
+            if (frame.mesh_count > 0 && frame.interactive_overlay && now < drawnAt_ + 16'000ULL) {
+                return;
+            }
         }
 
         const auto drawn = renderer_->draw(frame, *decoder_);
         drawnAt_ = now;
+        hadOverlayMeshes_ = (frame.mesh_count > 0);
 
         if (streaming && drawn.hdr != hdrSignal_) {
             hdrSignal_ = drawn.hdr;
@@ -767,7 +846,16 @@ private:
         HANDLE timer = CreateWaitableTimerExW(
             nullptr, nullptr, 2 /* CREATE_WAITABLE_TIMER_HIGH_RESOLUTION */, TIMER_ALL_ACCESS);
 
+        struct SentPad {
+            bool valid = false;
+            std::uint16_t activeMask = 0;
+            std::uint32_t buttons = 0;
+            std::uint8_t lt = 0, rt = 0;
+            std::int16_t lx = 0, ly = 0, rx = 0, ry = 0;
+            std::uint64_t sentAtUs = 0;
+        };
         std::array<Gamepad, 4> cachedPads{nullptr, nullptr, nullptr, nullptr};
+        std::array<SentPad, 4> lastSent{};
         std::uint64_t padRefreshAt = 0;
 
         auto quietAll = [&] {
@@ -785,6 +873,7 @@ private:
             if (!playing) {
                 quietAll();
                 cachedPads = {nullptr, nullptr, nullptr, nullptr};
+                lastSent = {};
                 padRefreshAt = 0;
                 if (inputWake_) WaitForSingleObjectEx(inputWake_, 200, FALSE);
                 else std::this_thread::sleep_for(std::chrono::milliseconds(16));
@@ -798,9 +887,11 @@ private:
                     const std::uint32_t count = std::min<std::uint32_t>(pads.Size(), 4u);
                     for (std::uint32_t i = 0; i < 4; ++i) {
                         cachedPads[i] = i < count ? pads.GetAt(i) : Gamepad{nullptr};
+                        if (!cachedPads[i]) lastSent[i].valid = false;
                     }
                 } catch (const hresult_error&) {
                     cachedPads = {nullptr, nullptr, nullptr, nullptr};
+                    lastSent = {};
                 }
                 padRefreshAt = now + 1'000'000ULL;
             }
@@ -821,12 +912,22 @@ private:
                         if (!playing) break;
                         if (i == 0) buttons = gate_.filter(buttons);
                     }
-                    if (engine_) {
+                    auto& prev = lastSent[i];
+                    const bool changed = !prev.valid ||
+                        prev.activeMask != activeMask ||
+                        prev.buttons != buttons ||
+                        prev.lt != sample.lt || prev.rt != sample.rt ||
+                        prev.lx != sample.lx || prev.ly != sample.ly ||
+                        prev.rx != sample.rx || prev.ry != sample.ry;
+                    if (engine_ && (changed || now >= prev.sentAtUs + 250'000ULL)) {
                         xjar_push_gamepad(engine_, i, activeMask, buttons,
                             sample.lt, sample.rt, sample.lx, sample.ly, sample.rx, sample.ry);
+                        prev = {true, activeMask, buttons, sample.lt, sample.rt,
+                                sample.lx, sample.ly, sample.rx, sample.ry, now};
                     }
                 } catch (const hresult_error&) {
                     cachedPads[i] = nullptr;
+                    lastSent[i].valid = false;
                 }
             }
 
@@ -873,10 +974,16 @@ private:
         keyboard_.hide();
         stopInputThread();
         releaseExtendedExecution();
+        xjar::raiseThreadPriority(0);
         matchDisplay(0, 0, false);
         displayMode_ = {};
         hdrSignal_ = false;
         streaming_ = false;
+        hadOverlayMeshes_ = false;
+        chordSinceUs_ = 0;
+        chordFired_ = false;
+        chordWasDown_ = false;
+        lastChordProgress_ = 0.0f;
         appSuspended_ = true;
         uiSounds_.suspend();
         if (engine_) xjar_suspend(engine_);
@@ -929,10 +1036,15 @@ private:
     std::atomic_bool suspending_{false}, resumed_{false};
     CoreWindow window_{nullptr};
     std::uint64_t failingSince_ = 0, rebuiltAt_ = 0, nextDisplayCheck_ = 0, settleUntil_ = 0, drawnAt_ = 0;
+    std::uint64_t uiPadsRefreshAt_ = 0, chordSinceUs_ = 0;
+    std::array<Gamepad, 4> uiPads_{nullptr, nullptr, nullptr, nullptr};
+    bool uiHasPad_ = false;
+    float lastChordProgress_ = 0.0f;
     unsigned rebuilds_ = 0;
     XjarDisplayInfo displayInfo_{};
     UiPadNavigator uiNav_;
-    bool closed_ = false, streaming_ = false, hdrSignal_ = false, appSuspended_ = false, chordWasDown_ = false;
+    bool closed_ = false, streaming_ = false, hdrSignal_ = false, appSuspended_ = false;
+    bool chordWasDown_ = false, chordFired_ = false, hadOverlayMeshes_ = false;
     std::tuple<int, int, bool> displayMode_{};
 };
 

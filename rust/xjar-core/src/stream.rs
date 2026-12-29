@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-only
 //! Bridges `nightjar_core::session::Session` to the Xbox C++/WinRT shell callbacks.
 
-use std::sync::atomic::{AtomicBool, AtomicU32};
+use std::net::IpAddr;
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::mpsc::Sender;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -11,9 +12,10 @@ use nightjar_core::http::{HostClient, LaunchRequest};
 use nightjar_core::sdp::{
     AudioConfiguration, CAPABILITY_DIRECT_SUBMIT, CAPABILITY_REFERENCE_FRAME_INVALIDATION_AV1,
     CAPABILITY_REFERENCE_FRAME_INVALIDATION_HEVC, COLOR_RANGE_FULL, COLOR_RANGE_LIMITED,
-    COLORSPACE_REC_709, COLORSPACE_REC_2020, ENCFLG_ALL, StreamConfig, VIDEO_FORMAT_AV1_MAIN8,
-    VIDEO_FORMAT_AV1_MAIN10, VIDEO_FORMAT_H264, VIDEO_FORMAT_H265, VIDEO_FORMAT_H265_MAIN10,
-    VIDEO_FORMAT_MASK_AV1, VIDEO_FORMAT_MASK_H265, VIDEO_FORMAT_MASK_10BIT,
+    COLORSPACE_REC_709, COLORSPACE_REC_2020, ENCFLG_ALL, ENCFLG_AUDIO, SCM_H264, StreamConfig,
+    VIDEO_FORMAT_AV1_MAIN8, VIDEO_FORMAT_AV1_MAIN10, VIDEO_FORMAT_H264, VIDEO_FORMAT_H265,
+    VIDEO_FORMAT_H265_MAIN10, VIDEO_FORMAT_MASK_AV1, VIDEO_FORMAT_MASK_H265,
+    VIDEO_FORMAT_MASK_10BIT,
 };
 use nightjar_core::session::{
     AudioRenderer, AudioSetup, DecodeStatus, HostInfo, InputHandle, Interrupt, Listener, Location,
@@ -21,7 +23,9 @@ use nightjar_core::session::{
 };
 use nightjar_core::video::{Frame, FrameType};
 use nightjar_desktop_config::config::{AudioChannels, CodecPreference, Settings};
+use nightjar_desktop_config::stream_types::{Display, start_bitrate, stream_mode};
 use nightjar_policy::http::ServerInfo;
+use ring::rand::{SecureRandom, SystemRandom};
 
 use crate::ffi_types::{
     Platform, XJAR_CODEC_AV1, XJAR_CODEC_H264, XJAR_CODEC_HEVC, XjarAudioConfig, XjarDisplayInfo,
@@ -56,13 +60,25 @@ pub struct RunningStream {
     pub width: u32,
     pub height: u32,
     pub fps: u32,
+    pub bitrate_kbps: u32,
     pub hdr: bool,
+    #[allow(dead_code)]
     pub vrr: bool,
+    pub codec: Arc<AtomicU32>,
     pub session: Session,
     pub input: InputHandle,
     pub render_us: Arc<AtomicU32>,
     pub hdr_active: Arc<AtomicBool>,
     pub arrived_pads: Mutex<u16>,
+}
+
+pub fn codec_name(codec: u32) -> &'static str {
+    match codec {
+        XJAR_CODEC_AV1 => "AV1",
+        XJAR_CODEC_HEVC => "HEVC",
+        XJAR_CODEC_H264 => "H.264",
+        _ => "Video",
+    }
 }
 
 impl RunningStream {
@@ -134,6 +150,7 @@ impl RunningStream {
 
 struct XboxVideoDecoder {
     platform: Platform,
+    codec: Arc<AtomicU32>,
 }
 
 impl VideoDecoder for XboxVideoDecoder {
@@ -146,6 +163,19 @@ impl VideoDecoder for XboxVideoDecoder {
             XJAR_CODEC_H264
         };
         let hdr10 = setup.format & VIDEO_FORMAT_MASK_10BIT != 0;
+        self.codec.store(codec, Ordering::Relaxed);
+        self.platform.log(
+            0,
+            &format!(
+                "STREAM video_setup codec={} {}x{}@{} hdr10={} format=0x{:x}",
+                codec_name(codec),
+                setup.width,
+                setup.height,
+                setup.fps,
+                hdr10,
+                setup.format
+            ),
+        );
         if self.platform.video_setup(
             codec,
             setup.width.max(1) as u32,
@@ -304,6 +334,77 @@ pub fn pick_audio_config(audio: AudioChannels) -> AudioConfiguration {
     }
 }
 
+/// Computes even-aligned `(width, height, fps, bitrate_kbps)` using Nightjar's stream mode math.
+pub fn resolve_stream_params(settings: &Settings, display: &XjarDisplayInfo) -> (u32, u32, u32, u32) {
+    let ui_display = Display {
+        width: display.width.max(1280),
+        height: display.height.max(720),
+        refresh_hz: display.refresh_hz.max(60) as f32,
+        refresh_reported: display.refresh_hz > 0,
+    };
+    let (raw_w, raw_h, raw_fps, _) = stream_mode(settings, ui_display);
+    let width = (raw_w.clamp(640, 3840) + 1) & !1;
+    let height = (raw_h.clamp(360, 2160) + 1) & !1;
+    let fps = raw_fps.clamp(30, 120);
+    let bitrate_kbps = start_bitrate(settings, width, height, fps, false, 0).max(2_000);
+    (width, height, fps, bitrate_kbps)
+}
+
+/// Keep video unencrypted on LAN (matching Moonlight / Nightjar webOS) so neither host nor Xbox
+/// wastes CPU encrypting tens of Mbps on a private home network; encrypt audio and input always.
+pub fn encryption_flags_for_address(address: &str) -> u32 {
+    let trimmed = address
+        .trim()
+        .trim_start_matches('[')
+        .trim_end_matches(']');
+    let Ok(ip) = trimmed.parse::<IpAddr>() else {
+        return ENCFLG_ALL;
+    };
+    let is_local = match ip {
+        IpAddr::V4(v4) => {
+            let o = v4.octets();
+            v4.is_private()
+                || v4.is_loopback()
+                || v4.is_link_local()
+                || (o[0] == 100 && (o[1] & 0xC0) == 64)
+        }
+        IpAddr::V6(v6) => {
+            if let Some(v4) = v6.to_ipv4_mapped() {
+                let o = v4.octets();
+                v4.is_private()
+                    || v4.is_loopback()
+                    || v4.is_link_local()
+                    || (o[0] == 100 && (o[1] & 0xC0) == 64)
+            } else {
+                let s = v6.segments()[0];
+                v6.is_loopback() || (s & 0xFE00) == 0xFC00 || (s & 0xFFC0) == 0xFE80
+            }
+        }
+    };
+    if is_local {
+        ENCFLG_AUDIO
+    } else {
+        ENCFLG_ALL
+    }
+}
+
+fn random_key_and_id() -> ([u8; 16], i32) {
+    let rng = SystemRandom::new();
+    let mut ri_key = [0u8; 16];
+    let mut id_bytes = [0u8; 4];
+    if rng.fill(&mut ri_key).is_ok() && rng.fill(&mut id_bytes).is_ok() {
+        return (ri_key, i32::from_be_bytes(id_bytes) & 0x7FFF_FFFF);
+    }
+    let now_seed = nightjar_core::session::now_us();
+    for (i, b) in ri_key.iter_mut().enumerate() {
+        *b = ((now_seed
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(i as u64))
+            >> 24) as u8;
+    }
+    (ri_key, (now_seed as i32) & 0x7FFF_FFFF)
+}
+
 /// Spawns the async HTTP launch/resume + `Session::start` worker thread.
 pub fn spawn_launch(
     args: StreamLaunchArgs,
@@ -314,21 +415,14 @@ pub fn spawn_launch(
     let _ = std::thread::Builder::new()
         .name("xjar-launch".into())
         .spawn(move || {
-            let width = if args.settings.width == 0 {
-                args.display.width.clamp(1280, 3840)
-            } else {
-                args.settings.width.clamp(1280, 3840)
+            let ui_display = Display {
+                width: args.display.width.max(1280),
+                height: args.display.height.max(720),
+                refresh_hz: args.display.refresh_hz.max(60) as f32,
+                refresh_reported: args.display.refresh_hz > 0,
             };
-            let height = if args.settings.height == 0 {
-                args.display.height.clamp(720, 2160)
-            } else {
-                args.settings.height.clamp(720, 2160)
-            };
-            let fps = if args.settings.fps == 0 {
-                args.display.refresh_hz.clamp(30, 120)
-            } else {
-                args.settings.fps.clamp(30, 120)
-            };
+            let (width, height, fps, bitrate_kbps) =
+                resolve_stream_params(&args.settings, &args.display);
             let hdr = args.settings.hdr && args.display.supports_hdr;
             let vrr = args.settings.vrr && args.display.supports_vrr;
             let audio_cfg = pick_audio_config(args.settings.audio);
@@ -338,22 +432,14 @@ pub fn spawn_launch(
                 args.app_name, args.host_name
             )));
 
-            let mut ri_key = [0u8; 16];
-            let now_seed = nightjar_core::session::now_us();
-            for (i, b) in ri_key.iter_mut().enumerate() {
-                *b = ((now_seed
-                    .wrapping_mul(6364136223846793005)
-                    .wrapping_add(i as u64))
-                    >> 24) as u8;
-            }
-            let ri_key_id = (now_seed as i32) & 0x7FFF_FFFF;
+            let (ri_key, ri_key_id) = random_key_and_id();
 
             let req = LaunchRequest {
                 app_id: args.app_id,
                 width,
                 height,
                 fps,
-                client_refresh_rate_x100: args.display.refresh_hz * 100,
+                client_refresh_rate_x100: fps * 100,
                 vrr,
                 play_local_audio: args.settings.play_audio_on_host,
                 hdr,
@@ -362,6 +448,11 @@ pub fn spawn_launch(
                 ri_key,
                 ri_key_id,
                 gamepad_mask: 0x0F,
+                virtual_display: args.settings.virtual_display,
+                virtual_display_scale: args.settings.virtual_display_scale,
+                virtual_display_dpi: args.settings.virtual_display_dpi,
+                host_display: args.settings.host_display.into(),
+                rate_change: true,
                 ..LaunchRequest::default()
             };
 
@@ -389,20 +480,29 @@ pub fn spawn_launch(
                 return;
             }
 
+            let stream_addr = reply
+                .stream_address
+                .clone()
+                .unwrap_or_else(|| args.address.clone());
+            let scm = {
+                let raw = args.info.trusted_codec_mode_support();
+                if raw != 0 { raw } else { SCM_H264 }
+            };
             let supported_formats = pick_video_formats(&args.settings, &args.display);
+            let encryption_flags = encryption_flags_for_address(&stream_addr);
             let mut ri_iv = [0u8; 16];
             ri_iv[..4].copy_from_slice(&ri_key_id.to_be_bytes());
             let mut stream_cfg = StreamConfig::default();
             stream_cfg.width = width as i32;
             stream_cfg.height = height as i32;
             stream_cfg.fps = fps as i32;
-            stream_cfg.bitrate_kbps = args.settings.bitrate_kbps.max(2000) as i32;
+            stream_cfg.bitrate_kbps = bitrate_kbps as i32;
             stream_cfg.audio = audio_cfg;
             stream_cfg.remote_input_aes_key = ri_key;
             stream_cfg.remote_input_aes_iv = ri_iv;
             stream_cfg.supported_video_formats = supported_formats;
             stream_cfg.client_refresh_rate_x100 = (fps * 100) as i32;
-            stream_cfg.screen_rate_x100 = args.display.refresh_hz * 100;
+            stream_cfg.screen_rate_x100 = ui_display.told_refresh_x100();
             stream_cfg.color_space = if hdr {
                 COLORSPACE_REC_2020
             } else {
@@ -413,31 +513,49 @@ pub fn spawn_launch(
             } else {
                 COLOR_RANGE_LIMITED
             };
-            stream_cfg.encryption_flags = ENCFLG_ALL;
-            stream_cfg.video_capabilities = CAPABILITY_DIRECT_SUBMIT
-                | CAPABILITY_REFERENCE_FRAME_INVALIDATION_HEVC
+            stream_cfg.encryption_flags = encryption_flags;
+            stream_cfg.video_fec = args.settings.error_correction.into();
+            // Do NOT set CAPABILITY_DIRECT_SUBMIT on video: run D3D11VA decode on its own thread
+            // so GPU/driver locks never stall the UDP receive thread.
+            stream_cfg.video_capabilities = CAPABILITY_REFERENCE_FRAME_INVALIDATION_HEVC
                 | CAPABILITY_REFERENCE_FRAME_INVALIDATION_AV1;
             stream_cfg.audio_capabilities = CAPABILITY_DIRECT_SUBMIT;
 
+            platform.log(
+                0,
+                &format!(
+                    "STREAM launch {width}x{height}@{fps} bitrate={bitrate_kbps}kbps formats=0x{supported_formats:x} scm=0x{scm:x} hdr={hdr} vrr={vrr} vsync={} enc=0x{encryption_flags:x}",
+                    args.settings.vsync
+                ),
+            );
+
             let host_info = HostInfo {
-                address: args.address.clone(),
-                app_version: args.info.app_version.clone().unwrap_or_default(),
+                address: stream_addr,
+                app_version: args
+                    .info
+                    .app_version
+                    .clone()
+                    .unwrap_or_else(|| "7.1.431.-1".into()),
                 rtsp_session_url: reply.rtsp_session_url.clone(),
-                server_codec_mode_support: args.info.trusted_codec_mode_support(),
+                server_codec_mode_support: scm,
             };
 
             let session_cfg = SessionConfig {
                 stream: stream_cfg,
                 location: Location::Auto,
-                network_grace: Duration::from_secs(5),
+                network_grace: Duration::from_millis(u64::from(args.settings.network_grace_ms)),
+                unbatched_input: true,
                 network_priority: true,
                 receive_decode_priority: true,
                 receive_coalescing: true,
+                decode_queue_bound: 2,
                 ..SessionConfig::default()
             };
 
+            let codec = Arc::new(AtomicU32::new(0));
             let decoder = Box::new(XboxVideoDecoder {
                 platform: platform.clone(),
+                codec: Arc::clone(&codec),
             });
             let audio = Box::new(XboxAudioRenderer {
                 platform: platform.clone(),
@@ -458,8 +576,10 @@ pub fn spawn_launch(
                         width,
                         height,
                         fps,
+                        bitrate_kbps,
                         hdr,
                         vrr,
+                        codec,
                         session,
                         input,
                         render_us: Arc::new(AtomicU32::new(0)),
@@ -472,4 +592,64 @@ pub fn spawn_launch(
                 }
             }
         });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn resolve_stream_params_uses_automatic_bitrate_not_2mbps() {
+        let settings = Settings::default();
+        assert_eq!(settings.bitrate_kbps, 0);
+
+        let fhd60 = XjarDisplayInfo {
+            width: 1920,
+            height: 1080,
+            refresh_hz: 60,
+            ..Default::default()
+        };
+        assert_eq!(
+            resolve_stream_params(&settings, &fhd60),
+            (1920, 1080, 60, 20_000)
+        );
+
+        let uhd60 = XjarDisplayInfo {
+            width: 3840,
+            height: 2160,
+            refresh_hz: 60,
+            ..Default::default()
+        };
+        assert_eq!(
+            resolve_stream_params(&settings, &uhd60),
+            (3840, 2160, 60, 80_000)
+        );
+
+        let mut custom = Settings::default();
+        custom.bitrate_kbps = 35_000;
+        assert_eq!(
+            resolve_stream_params(&custom, &fhd60),
+            (1920, 1080, 60, 35_000)
+        );
+    }
+
+    #[test]
+    fn encryption_flags_lan_vs_remote() {
+        assert_eq!(encryption_flags_for_address("192.168.1.42"), ENCFLG_AUDIO);
+        assert_eq!(encryption_flags_for_address("10.0.0.5"), ENCFLG_AUDIO);
+        assert_eq!(encryption_flags_for_address("172.16.4.8"), ENCFLG_AUDIO);
+        assert_eq!(encryption_flags_for_address("100.64.0.10"), ENCFLG_AUDIO);
+        assert_eq!(encryption_flags_for_address("127.0.0.1"), ENCFLG_AUDIO);
+        assert_eq!(encryption_flags_for_address("[::1]"), ENCFLG_AUDIO);
+        assert_eq!(encryption_flags_for_address("[fd00::1]"), ENCFLG_AUDIO);
+        assert_eq!(encryption_flags_for_address("[fe80::1]"), ENCFLG_AUDIO);
+        assert_eq!(
+            encryption_flags_for_address("[::ffff:192.168.1.10]"),
+            ENCFLG_AUDIO
+        );
+
+        assert_eq!(encryption_flags_for_address("8.8.8.8"), ENCFLG_ALL);
+        assert_eq!(encryption_flags_for_address("play.example.com"), ENCFLG_ALL);
+        assert_eq!(encryption_flags_for_address("[2001:db8::1]"), ENCFLG_ALL);
+    }
 }

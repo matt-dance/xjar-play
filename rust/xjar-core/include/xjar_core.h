@@ -173,6 +173,8 @@ typedef struct XjarFrame {
     bool streaming_input;
     bool hdr_requested;
     bool vrr_requested;
+    bool fast_refresh_requested;
+    bool interactive_overlay;
     uint32_t upscaler; // enum XjarUpscaler
     float upscale_sharpness;
     uint32_t repaint_after_ms;
@@ -192,6 +194,7 @@ void xjar_push_nav_key(XjarEngine *engine, uint32_t nav_key, bool pressed, bool 
 void xjar_push_text(XjarEngine *engine, const char *text_utf8);
 void xjar_osk_closed(XjarEngine *engine, bool submitted);
 void xjar_toggle_control_center(XjarEngine *engine);
+void xjar_set_chord_hold_progress(XjarEngine *engine, float progress);
 
 // Real-time streaming input (thread-safe: may be called from the 250 Hz WGI gamepad thread)
 void xjar_push_gamepad(XjarEngine *engine, uint8_t slot, uint16_t active_mask, uint32_t buttons,
