@@ -230,6 +230,19 @@ pub unsafe extern "C" fn xjar_note_frame_presented(
 }
 
 #[unsafe(no_mangle)]
+pub unsafe extern "C" fn xjar_note_audio(
+    engine: *mut XjarEngine,
+    decoded_packets: u64,
+    audible_packets: u64,
+    playing: bool,
+) {
+    if !engine.is_null() {
+        // SAFETY: caller owns `engine` on UI thread.
+        unsafe { (*engine).inner.note_audio(decoded_packets, audible_packets, playing) };
+    }
+}
+
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn xjar_tick(
     engine: *mut XjarEngine,
     screen_width: u32,

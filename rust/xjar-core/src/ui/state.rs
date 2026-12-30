@@ -4,7 +4,7 @@
 use egui::{Rect, TextureHandle};
 use nightjar_policy::http::{App as HostApp, ServerInfo};
 
-use crate::stream::DisplaySync;
+use crate::stream::{AudioProblem, DisplaySync};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum ConsoleTab {
@@ -182,6 +182,8 @@ pub struct StreamOverlaySnapshot {
     pub quit_confirm_focus: usize,
     pub alt_tab_active: bool,
     pub hold_progress_step: i32, // 0..=60
+    pub audio_problem: Option<AudioProblem>,
+    pub audio_notice: Option<AudioProblem>,
 }
 
 /// Interactive Windows Alt+Tab switcher state and wire key sequence emitter.

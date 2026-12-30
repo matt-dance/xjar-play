@@ -36,6 +36,7 @@
 #include <winrt/Windows.Foundation.Collections.h>
 #include <winrt/Windows.Foundation.h>
 #include <winrt/Windows.Gaming.Input.h>
+#include <winrt/Windows.Media.Devices.h>
 #include <winrt/Windows.Storage.h>
 #include <winrt/Windows.System.h>
 #include <winrt/Windows.UI.Core.h>
@@ -320,7 +321,15 @@ struct View : implements<View, IFrameworkViewSource, IFrameworkView> {
             padEventsRegistered_ = true;
         } catch (const hresult_error&) {}
         uiSounds_.init();
-        audio_.initEngine();
+        try {
+            // HDMI mode switches and Xbox audio settings can replace the default device mid-stream.
+            audioDeviceToken_ = Windows::Media::Devices::MediaDevice::DefaultAudioRenderDeviceChanged(
+                [this](auto&&, auto&&) {
+                    xjar::logNote("AUDIO default device changed");
+                    audio_.deviceChanged();
+                    uiSounds_.deviceChanged();
+                });
+        } catch (const hresult_error&) {}
         createRenderer();
     }
 
@@ -425,7 +434,12 @@ struct View : implements<View, IFrameworkViewSource, IFrameworkView> {
             padEventsRegistered_ = false;
         }
         destroyEngine();
-        audio_.shutdown();
+        if (audioDeviceToken_) {
+            try {
+                Windows::Media::Devices::MediaDevice::DefaultAudioRenderDeviceChanged(audioDeviceToken_);
+            } catch (const hresult_error&) {}
+            audioDeviceToken_ = {};
+        }
         uiSounds_.shutdown();
         if (inputWake_) {
             CloseHandle(inputWake_);
@@ -554,17 +568,10 @@ private:
             if (slot >= self->rumbles_.size()) return;
             std::lock_guard g(self->rumbleLock_);
             auto& r = self->rumbles_[slot];
-            if (low || high) {
-                r.low = low / 65535.0;
-                r.high = high / 65535.0;
-            }
-            if (lt || rt) {
-                r.leftTrigger = lt / 65535.0;
-                r.rightTrigger = rt / 65535.0;
-            }
-            if (!low && !high && !lt && !rt) {
-                r.low = r.high = r.leftTrigger = r.rightTrigger = 0.0;
-            }
+            r.low = low / 65535.0;
+            r.high = high / 65535.0;
+            r.leftTrigger = lt / 65535.0;
+            r.rightTrigger = rt / 65535.0;
             r.dirty = true;
             r.updatedAtUs = xjar::clockUs();
         };
@@ -706,6 +713,10 @@ private:
             if (text != clockText_) {
                 clockText_ = text;
                 xjar_set_clock(engine_, clockText_.c_str());
+            }
+            if (streaming_) {
+                const auto audio = audio_.status();
+                xjar_note_audio(engine_, audio.decoded, audio.audible, audio.playing);
             }
             clockRefreshAt_ = now + 1'000'000ULL;
         }
@@ -1093,7 +1104,6 @@ private:
         prevWantGame_ = false;
         lastChordProgress_ = 0.0f;
         appSuspended_ = true;
-        audio_.suspend();
         uiSounds_.suspend();
         if (engine_) xjar_suspend(engine_);
         if (renderer_) renderer_->trim();
@@ -1108,7 +1118,6 @@ private:
         if (!appSuspended_) return;
         xjar::logNote("APP resuming");
         appSuspended_ = false;
-        audio_.resume();
         uiSounds_.resume();
         refreshDisplayInfo(displayInfo_);
         displayInfo_.supports_vrr = renderer_->tearingSupported();
@@ -1154,6 +1163,7 @@ private:
     std::array<Gamepad, 4> uiPads_{nullptr, nullptr, nullptr, nullptr};
     winrt::event_token padAddedToken_{};
     winrt::event_token padRemovedToken_{};
+    winrt::event_token audioDeviceToken_{};
     bool padEventsRegistered_ = false;
     std::string clockText_;
     float lastChordProgress_ = 0.0f;

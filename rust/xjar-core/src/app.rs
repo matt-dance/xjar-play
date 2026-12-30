@@ -30,7 +30,8 @@ use crate::ffi_types::{
 };
 use crate::mdns::{DiscoveredHost, MdnsBrowser};
 use crate::stream::{
-    DisplaySync, RunningStream, StreamEvent, StreamLaunchArgs, codec_name, spawn_launch,
+    AudioHealth, AudioProblem, DisplaySync, RunningStream, StreamEvent, StreamLaunchArgs,
+    StreamSlot, codec_name, spawn_launch,
 };
 use crate::ui::grid;
 use crate::ui::render::{UiSnapshot, draw_shell, draw_stream_overlay};
@@ -41,7 +42,9 @@ use crate::ui::state::{
 };
 use crate::ui::style::install_fonts;
 
-const MAX_COVER_TEXTURES: usize = 48;
+const MAX_COVER_TEXTURES: usize = 96;
+/// How long the pill about missing sound stays up; the Quick Menu keeps showing it.
+const AUDIO_NOTICE_SECS: f64 = 12.0;
 const MAX_COVERS_IN_FLIGHT: usize = 4;
 
 #[derive(Clone)]
@@ -79,7 +82,8 @@ enum WorkerEvent {
         image: egui::ColorImage,
     },
     CoverFailed,
-    Stream(StreamEvent),
+    /// With the launch it belongs to: a cancelled or finished one may still report.
+    Stream(u64, StreamEvent),
 }
 
 pub struct XjarApp {
@@ -119,6 +123,8 @@ pub struct XjarApp {
     active_stream_name: String,
     active_host_name: String,
     running: Arc<Mutex<Option<RunningStream>>>,
+    slot: Arc<StreamSlot>,
+    launch_seq: u64,
     streaming_flag: Arc<AtomicBool>,
     wants_game_input_flag: Arc<AtomicBool>,
 
@@ -140,6 +146,11 @@ pub struct XjarApp {
     drawn_overlay: Option<StreamOverlaySnapshot>,
     last_overlay_viewport: (u32, u32, u32),
     last_stats_log_secs: f64,
+
+    stream_started_secs: f64,
+    audio_health: AudioHealth,
+    audio_problem: Option<AudioProblem>,
+    audio_notice_until: Option<f64>,
 
     // Cover art LRU cache.
     covers: HashMap<(String, i32), TextureHandle>,
@@ -227,6 +238,8 @@ impl XjarApp {
             active_stream_name: String::new(),
             active_host_name: String::new(),
             running: Arc::new(Mutex::new(None)),
+            slot: Arc::default(),
+            launch_seq: 0,
             streaming_flag: Arc::new(AtomicBool::new(false)),
             wants_game_input_flag: Arc::new(AtomicBool::new(false)),
             quick_menu_open: false,
@@ -245,6 +258,10 @@ impl XjarApp {
             drawn_overlay: None,
             last_overlay_viewport: (0, 0, 0),
             last_stats_log_secs: 0.0,
+            stream_started_secs: 0.0,
+            audio_health: AudioHealth::default(),
+            audio_problem: None,
+            audio_notice_until: None,
             covers: HashMap::new(),
             cover_used: HashMap::new(),
             cover_requested: HashSet::new(),
@@ -451,9 +468,7 @@ impl XjarApp {
                 {
                     if nav_key == XJAR_NAV_BACK {
                         self.play_ui_sound(XJAR_SOUND_BACK);
-                        if let Some(int) = self.connecting_interrupt.take() {
-                            int.interrupt();
-                        }
+                        self.cancel_connecting();
                         self.overlay = ScreenOverlay::None;
                     }
                 }
@@ -1227,9 +1242,55 @@ impl XjarApp {
         }
     }
 
+    pub fn note_audio(&mut self, decoded_packets: u64, audible_packets: u64, playing: bool) {
+        self.audio_health = AudioHealth { decoded_packets, audible_packets, playing };
+    }
+
+    fn update_audio_problem(&mut self, now_secs: f64) {
+        let received = self.running.lock().ok().and_then(|g| {
+            g.as_ref()
+                .map(|s| s.audio_packets_received.load(Ordering::Relaxed))
+        });
+        let Some(received) = received else {
+            return;
+        };
+        let secs = now_secs - self.stream_started_secs;
+        let found = AudioProblem::find(secs, received, &self.audio_health);
+        if found == self.audio_problem {
+            return;
+        }
+        self.audio_problem = found;
+        match found {
+            Some(problem) => {
+                self.platform.log(
+                    1,
+                    &format!(
+                        "STREAM audio problem: {} after {secs:.0}s rx={received} {:?}",
+                        problem.label(),
+                        self.audio_health
+                    ),
+                );
+                // One pill per stream; after that it stays in the Quick Menu.
+                self.audio_notice_until
+                    .get_or_insert(now_secs + AUDIO_NOTICE_SECS);
+            }
+            None => self.platform.log(0, "STREAM audio recovered"),
+        }
+    }
+
+    fn audio_notice(&self, now_secs: f64) -> Option<AudioProblem> {
+        self.audio_problem
+            .filter(|_| self.audio_notice_until.is_some_and(|until| now_secs < until))
+    }
+
     pub fn suspend(&mut self) {
         self.close_osk();
+        if self.connecting_interrupt.is_some() {
+            self.cancel_connecting();
+            self.overlay = ScreenOverlay::None;
+        }
         self.stop_active_stream();
+        self.slot.drain();
         self.manager.set_polling_paused(true);
         self.drop_all_covers();
     }
@@ -1260,6 +1321,7 @@ impl XjarApp {
             self.log_stream_stats_if_due(now_secs);
 
             let any_visible = self.settings.overlay
+                || self.audio_notice(now_secs).is_some()
                 || self.quick_menu_open
                 || self.alt_tab.active
                 || (self.chord_hold_progress > 0.05 && !self.quick_menu_open);
@@ -1331,12 +1393,6 @@ impl XjarApp {
         }
         if self.selected_pc > self.hosts.len() {
             self.selected_pc = self.hosts.len();
-        }
-        for g in &self.cached_games {
-            if g.cover.is_some() {
-                let key = (g.host_uuid.clone(), g.app_id);
-                self.cover_used.insert(key, self.art_frame);
-            }
         }
         self.evict_covers();
         self.request_missing_covers();
@@ -1462,6 +1518,8 @@ impl XjarApp {
             quit_confirm_focus: if qm { self.quit_confirm_focus } else { 0 },
             alt_tab_active: self.alt_tab.active,
             hold_progress_step: hold_step,
+            audio_problem: self.audio_problem.filter(|_| qm),
+            audio_notice: self.audio_notice(now_secs).filter(|_| !qm),
         }
     }
 
@@ -1488,6 +1546,7 @@ impl XjarApp {
             self.metrics_last_bytes = bytes;
         }
         self.metrics_at_secs = now_secs;
+        self.update_audio_problem(now_secs);
     }
 
     fn log_stream_stats_if_due(&mut self, now_secs: f64) {
@@ -1501,7 +1560,7 @@ impl XjarApp {
                 let rtt_ms = st.rtt.map_or(0.0, |(rtt, _)| rtt.as_secs_f32() * 1000.0);
                 let render_ms = s.render_us.load(Ordering::Relaxed) as f32 / 1000.0;
                 let cname = codec_name(s.codec.load(Ordering::Relaxed));
-                let aud_cb = s.audio_packets_decoded.load(Ordering::Relaxed);
+                let aud_cb = s.audio_packets_received.load(Ordering::Relaxed);
                 let tearing = s.tearing_active.load(Ordering::Relaxed);
                 format!(
                     "STREAM stats codec={cname} {}x{}@{} fps={} mbps={:.1} br={}kbps tearing={} rtt={:.1}ms render={:.1}ms drops={} dec_drops={} q_ovf={} fec_rec={} need_idr={} rx_pkts={} aud_rx={} aud_cb={} aud_dec_fail={} aud_inv={}",
@@ -1802,7 +1861,12 @@ impl XjarApp {
                 WorkerEvent::CoverFailed => {
                     self.covers_in_flight = self.covers_in_flight.saturating_sub(1);
                 }
-                WorkerEvent::Stream(sev) => match sev {
+                WorkerEvent::Stream(seq, sev) if seq != self.launch_seq => {
+                    if let StreamEvent::Started(stream) = sev {
+                        self.slot.stop_in_background(move || stream.stop());
+                    }
+                }
+                WorkerEvent::Stream(_, sev) => match sev {
                     StreamEvent::Stage(stage) => {
                         if let ScreenOverlay::Connecting { stage: dst, .. } = &mut self.overlay {
                             *dst = stage;
@@ -1835,6 +1899,10 @@ impl XjarApp {
                         self.drawn_overlay = None;
                         self.last_overlay_viewport = (0, 0, 0);
                         self.last_stats_log_secs = self.last_time;
+                        self.stream_started_secs = self.last_time;
+                        self.audio_health = AudioHealth::default();
+                        self.audio_problem = None;
+                        self.audio_notice_until = None;
                         self.update_input_flags();
                         self.play_ui_sound(XJAR_SOUND_LAUNCH_GAME);
                     }
@@ -1871,6 +1939,8 @@ impl XjarApp {
                     StreamEvent::Terminated(code) => {
                         let name = self.active_stream_name.clone();
                         self.platform.log(1, &format!("STREAM terminated code={code}"));
+                        // It may end before it was reported as started.
+                        self.cancel_connecting();
                         self.stop_active_stream();
                         if code != 0 {
                             self.overlay = ScreenOverlay::Error {
@@ -2032,10 +2102,8 @@ impl XjarApp {
             return;
         }
         let budget = MAX_COVERS_IN_FLIGHT - self.covers_in_flight;
-        let start = self.selected_game.saturating_sub(7);
-        let end = (self.selected_game + 21).min(self.cached_games.len());
         let mut to_fetch = Vec::with_capacity(budget);
-        for g in &self.cached_games[start..end] {
+        for g in &self.cached_games[self.cover_window()] {
             if to_fetch.len() >= budget {
                 break;
             }
@@ -2168,6 +2236,8 @@ impl XjarApp {
             .unwrap_or_else(|| (format!("App {app_id}"), String::new(), "the running game".to_owned()));
 
         let interrupt = Arc::new(Interrupt::default());
+        self.launch_seq += 1;
+        let seq = self.launch_seq;
         self.connecting_started_at = self.last_time;
         self.last_launch = Some(LaunchRecord {
             host_uuid: host_uuid.to_owned(),
@@ -2187,7 +2257,7 @@ impl XjarApp {
         let main_tx = self.events_tx.clone();
         let _ = std::thread::spawn(move || {
             for ev in srx {
-                if main_tx.send(WorkerEvent::Stream(ev)).is_err() {
+                if main_tx.send(WorkerEvent::Stream(seq, ev)).is_err() {
                     break;
                 }
             }
@@ -2210,6 +2280,7 @@ impl XjarApp {
                 display: self.display,
             },
             self.platform.clone(),
+            Arc::clone(&self.slot),
             interrupt,
             stx,
         );
@@ -2221,13 +2292,27 @@ impl XjarApp {
             .lock()
             .ok()
             .and_then(|g| g.as_ref().map(|s| s.host_uuid.clone()));
-        self.stop_active_stream();
-        if let Some(uuid) = active_uuid {
-            self.quit_remote_app(&uuid);
+        let manager = Arc::clone(&self.manager);
+        self.stop_active_stream_then(move || {
+            if let Some(uuid) = active_uuid {
+                quit_remote_app(&manager, &uuid);
+            }
+        });
+    }
+
+    fn cancel_connecting(&mut self) {
+        if let Some(interrupt) = self.connecting_interrupt.take() {
+            interrupt.interrupt();
         }
+        self.launch_seq += 1;
     }
 
     fn stop_active_stream(&mut self) {
+        self.stop_active_stream_then(|| {});
+    }
+
+    /// Leaves the stream at once; the session ends in the background, and `then` runs after it.
+    fn stop_active_stream_then(&mut self, then: impl FnOnce() + Send + 'static) {
         // Guarantee Alt is never left stuck down on the remote PC when leaving the stream.
         self.release_alt_tab();
         self.streaming_flag.store(false, Ordering::Release);
@@ -2238,10 +2323,13 @@ impl XjarApp {
         self.last_overlay_viewport = (0, 0, 0);
         self.packer.clear();
         self.update_input_flags();
-        if let Ok(mut guard) = self.running.lock()
-            && let Some(stream) = guard.take()
-        {
-            stream.stop();
+        let stream = self.running.lock().ok().and_then(|mut guard| guard.take());
+        if let Some(stream) = stream {
+            self.launch_seq += 1;
+            self.slot.stop_in_background(move || {
+                stream.stop();
+                then();
+            });
         }
         self.platform.request_display_mode(0, 0, 0, false, false);
         self.manager.set_polling_paused(false);
@@ -2250,19 +2338,7 @@ impl XjarApp {
     fn quit_remote_app(&self, uuid: &str) {
         let manager = Arc::clone(&self.manager);
         let uuid_owned = uuid.to_owned();
-        let _ = std::thread::spawn(move || {
-            if let Some(snap) = manager.get_snapshot(&uuid_owned) {
-                let ep = snap.request_endpoint();
-                if let Ok(client) = manager.pool().borrow(
-                    &ep.address,
-                    ep.port,
-                    snap.request_https_port(),
-                    snap.entry.server_certificate_der().as_deref(),
-                ) {
-                    let _ = client.cancel();
-                }
-            }
-        });
+        let _ = std::thread::spawn(move || quit_remote_app(&manager, &uuid_owned));
     }
 
     fn sync_hosts_from_manager(&mut self) {
@@ -2328,9 +2404,21 @@ impl XjarApp {
         }
     }
 
+    /// The games on screen and the rows around them, whose covers stay loaded.
+    fn cover_window(&self) -> std::ops::Range<usize> {
+        let end = (self.selected_game + 21).min(self.cached_games.len());
+        self.selected_game.saturating_sub(14).min(end)..end
+    }
+
     fn evict_covers(&mut self) {
         if self.covers.len() <= MAX_COVER_TEXTURES {
             return;
+        }
+        for g in &self.cached_games[self.cover_window()] {
+            if g.cover.is_some() {
+                self.cover_used
+                    .insert((g.host_uuid.clone(), g.app_id), self.art_frame);
+            }
         }
         let mut entries: Vec<(u64, (String, i32))> = self
             .covers
@@ -2345,6 +2433,7 @@ impl XjarApp {
             }
             self.covers.remove(&key);
             self.cover_used.remove(&key);
+            self.cover_requested.remove(&key);
             self.games_dirty = true;
         }
     }
@@ -2383,8 +2472,25 @@ impl XjarApp {
 
 impl Drop for XjarApp {
     fn drop(&mut self) {
+        self.cancel_connecting();
         self.stop_active_stream();
+        self.slot.drain();
         self.manager.shutdown();
+    }
+}
+
+fn quit_remote_app(manager: &HostManager, uuid: &str) {
+    let Some(snap) = manager.get_snapshot(uuid) else {
+        return;
+    };
+    let ep = snap.request_endpoint();
+    if let Ok(client) = manager.pool().borrow(
+        &ep.address,
+        ep.port,
+        snap.request_https_port(),
+        snap.entry.server_certificate_der().as_deref(),
+    ) {
+        let _ = client.cancel();
     }
 }
 
@@ -2533,7 +2639,7 @@ mod tests {
         assert_eq!(app.visible_games().len(), 1);
         assert_eq!(app.visible_games()[0].title, "Zelda");
 
-        assert_eq!(SettingId::ALL.len(), 11);
+        assert_eq!(SettingId::ALL.len(), 12);
 
         drop(app);
         let _ = std::fs::remove_dir_all(&dir);
@@ -2679,6 +2785,62 @@ mod tests {
     }
 
     #[test]
+    fn a_cancelled_launch_cannot_report_back() {
+        let (mut app, dir) = make_test_app("cancelled");
+        let interrupt = Arc::new(Interrupt::default());
+        let seq = app.launch_seq;
+        app.connecting_interrupt = Some(Arc::clone(&interrupt));
+        app.overlay = ScreenOverlay::Connecting {
+            app_name: "Zelda".into(),
+            host_name: "PC".into(),
+            stage: String::new(),
+        };
+        app.push_nav_key(XJAR_NAV_BACK, true, false);
+        assert!(interrupt.is_interrupted());
+        let _ = app
+            .events_tx
+            .send(WorkerEvent::Stream(seq, StreamEvent::Failed("interrupted".into())));
+        let mut frame = XjarFrame::default();
+        app.tick(1920, 1080, 1.0, 1.0, &mut frame);
+        assert!(matches!(app.overlay, ScreenOverlay::None));
+        drop(app);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn covers_off_screen_are_dropped_and_can_be_loaded_again() {
+        let (mut app, dir) = make_test_app("covers");
+        let count = MAX_COVER_TEXTURES as i32 + 40;
+        let key = |id: i32| ("pc-1".to_owned(), id);
+        for id in 0..count {
+            let image = egui::ColorImage::filled([1, 1], egui::Color32::WHITE);
+            let tex = app.egui.load_texture("t", image, egui::TextureOptions::LINEAR);
+            app.covers.insert(key(id), tex.clone());
+            app.cover_requested.insert(key(id));
+            app.cached_games.push(GameItem {
+                host_uuid: "pc-1".into(),
+                host_name: "PC".into(),
+                app_id: id,
+                app_uuid: String::new(),
+                title: String::new(),
+                running: false,
+                favorite: false,
+                cover: Some(tex),
+            });
+        }
+        app.art_frame = 1;
+        app.selected_game = 60;
+        app.evict_covers();
+        assert_eq!(app.covers.len(), MAX_COVER_TEXTURES);
+        assert!((46..81).all(|id| app.covers.contains_key(&key(id))));
+        for id in 0..count {
+            assert_eq!(app.covers.contains_key(&key(id)), app.cover_requested.contains(&key(id)));
+        }
+        drop(app);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn chord_hold_and_confirm_replace_and_stream_failure_work() {
         let (mut app, dir) = make_test_app("overlays");
         app.streaming_flag.store(true, Ordering::Release);
@@ -2700,7 +2862,7 @@ mod tests {
             app_name: "Zelda".into(),
             resume: false,
         });
-        let _ = app.events_tx.send(WorkerEvent::Stream(StreamEvent::NeedsConfirmReplace {
+        let _ = app.events_tx.send(WorkerEvent::Stream(app.launch_seq, StreamEvent::NeedsConfirmReplace {
             running: "Desktop".into(),
         }));
         app.tick(1920, 1080, 1.0, 1.2, &mut frame);
@@ -2710,7 +2872,7 @@ mod tests {
                 if app_name == "Zelda" && running_name == "Desktop"
         ));
 
-        let _ = app.events_tx.send(WorkerEvent::Stream(StreamEvent::Failed(
+        let _ = app.events_tx.send(WorkerEvent::Stream(app.launch_seq, StreamEvent::Failed(
             "Host refused launch".into(),
         )));
         app.tick(1920, 1080, 1.0, 1.3, &mut frame);

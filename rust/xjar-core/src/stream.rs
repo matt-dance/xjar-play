@@ -3,7 +3,7 @@
 
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::mpsc::Sender;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::time::Duration;
 
 use nightjar_core::control::ControlEvent;
@@ -27,6 +27,120 @@ use ring::rand::{SecureRandom, SystemRandom};
 use crate::ffi_types::{
     Platform, XJAR_CODEC_AV1, XJAR_CODEC_H264, XJAR_CODEC_HEVC, XjarAudioConfig, XjarDisplayInfo,
 };
+
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// The one decoder and audio output, which streams take in turn. Ending a stream waits up to
+/// seconds for the PC's goodbye, so that happens off the UI thread, and the next stream only starts
+/// once it is done.
+#[derive(Default)]
+pub struct StreamSlot {
+    stopping: Mutex<usize>,
+    idle: Condvar,
+    starting: Mutex<()>,
+}
+
+impl StreamSlot {
+    pub fn stop_in_background(self: &Arc<Self>, stop: impl FnOnce() + Send + 'static) {
+        struct Done(Arc<StreamSlot>);
+        impl Drop for Done {
+            fn drop(&mut self) {
+                *lock(&self.0.stopping) -= 1;
+                self.0.idle.notify_all();
+            }
+        }
+        *lock(&self.stopping) += 1;
+        let done = Done(Arc::clone(self));
+        // If no thread can be had, dropping the closure ends the stream right here.
+        let _ = std::thread::Builder::new()
+            .name("xjar-stop".into())
+            .spawn(move || {
+                let _done = done;
+                stop();
+            });
+    }
+
+    /// Waits until nothing uses the decoder or audio output: ended streams, and a launch, which has to
+    /// be interrupted first.
+    pub fn drain(&self) {
+        drop(self.start());
+    }
+
+    fn wait_idle(&self) {
+        let _idle = self
+            .idle
+            .wait_while(lock(&self.stopping), |stopping| *stopping > 0)
+            .unwrap_or_else(|e| e.into_inner());
+    }
+
+    /// Exclusive use of the decoder and audio output while a session starts.
+    fn start(&self) -> MutexGuard<'_, ()> {
+        let starting = lock(&self.starting);
+        self.wait_idle();
+        starting
+    }
+}
+
+/// What the Xbox shell reports about the running stream's sound.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct AudioHealth {
+    pub decoded_packets: u64,
+    pub audible_packets: u64,
+    pub playing: bool,
+}
+
+/// Why a stream has no sound, by the first place it goes missing.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AudioProblem {
+    /// No audio packets arrive.
+    NothingReceived,
+    /// Packets arrive, and every one of them is digital silence.
+    PcSilent,
+    /// Packets arrive but cannot be decoded, or the console's audio device takes none.
+    NotPlaying,
+}
+
+impl AudioProblem {
+    const SETTLE_SECS: f64 = 10.0;
+    /// Loading screens and launchers are often silent for a while.
+    const SILENCE_SECS: f64 = 30.0;
+
+    pub fn find(stream_secs: f64, received_packets: u64, health: &AudioHealth) -> Option<Self> {
+        if stream_secs < Self::SETTLE_SECS {
+            None
+        } else if received_packets == 0 {
+            Some(Self::NothingReceived)
+        } else if health.decoded_packets == 0 || !health.playing {
+            Some(Self::NotPlaying)
+        } else if health.audible_packets == 0 && stream_secs >= Self::SILENCE_SECS {
+            Some(Self::PcSilent)
+        } else {
+            None
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::NothingReceived => "PC sends no audio",
+            Self::PcSilent => "PC is silent",
+            Self::NotPlaying => "Xbox cannot play it",
+        }
+    }
+
+    pub fn notice(self) -> &'static str {
+        match self {
+            Self::NothingReceived => {
+                "No sound: the PC sends no audio. Check its streaming app's audio settings and firewall."
+            }
+            Self::PcSilent => {
+                "The PC is sending silence. If the game should have sound, try Settings > PC speakers > On."
+            }
+            Self::NotPlaying => "No sound: the Xbox could not play the PC's audio. Still trying.",
+        }
+    }
+}
 
 /// 3-state display sync mode matching XNOW Play (`VSync`, `VSync at 120 Hz`, `VRR (fastest)`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -156,7 +270,7 @@ pub struct RunningStream {
     pub tearing_active: Arc<AtomicBool>,
     pub video_bytes_rx: Arc<AtomicU64>,
     pub presented_frames: Arc<AtomicU64>,
-    pub audio_packets_decoded: Arc<AtomicU64>,
+    pub audio_packets_received: Arc<AtomicU64>,
     pub arrived_pads: Mutex<u16>,
 }
 
@@ -351,9 +465,35 @@ impl AudioRenderer for XboxAudioRenderer {
     }
 }
 
+/// Main motors, then impulse triggers. The PC sets the two pairs with separate messages, so each
+/// message has to leave the other pair running.
+type Motors = [u16; 4];
+
 struct XboxListener {
     platform: Platform,
     tx: Sender<StreamEvent>,
+    motors: Mutex<[Motors; 4]>,
+}
+
+fn set_motor_pair(
+    motors: &mut [Motors; 4],
+    controller: u16,
+    first: usize,
+    pair: [u16; 2],
+) -> Option<Motors> {
+    let pad = motors.get_mut(usize::from(controller))?;
+    pad[first..first + 2].copy_from_slice(&pair);
+    Some(*pad)
+}
+
+impl XboxListener {
+    fn rumble(&self, controller: u16, first: usize, pair: [u16; 2]) {
+        if let Some([low, high, left, right]) =
+            set_motor_pair(&mut lock(&self.motors), controller, first, pair)
+        {
+            self.platform.rumble(controller, low, high, left, right);
+        }
+    }
 }
 
 impl Listener for XboxListener {
@@ -378,17 +518,12 @@ impl Listener for XboxListener {
                 controller,
                 low_frequency,
                 high_frequency,
-            } => {
-                self.platform
-                    .rumble(controller, low_frequency, high_frequency, 0, 0);
-            }
+            } => self.rumble(controller, 0, [low_frequency, high_frequency]),
             ControlEvent::RumbleTriggers {
                 controller,
                 left,
                 right,
-            } => {
-                self.platform.rumble(controller, 0, 0, left, right);
-            }
+            } => self.rumble(controller, 2, [left, right]),
             _ => {}
         }
     }
@@ -484,6 +619,7 @@ fn random_key_and_id() -> ([u8; 16], i32) {
 pub fn spawn_launch(
     args: StreamLaunchArgs,
     platform: Platform,
+    slot: Arc<StreamSlot>,
     interrupt: Arc<Interrupt>,
     tx: Sender<StreamEvent>,
 ) {
@@ -523,7 +659,7 @@ pub fn spawn_launch(
                 fps,
                 client_refresh_rate_x100: fps * 100,
                 vrr,
-                play_local_audio: false,
+                play_local_audio: args.settings.play_audio_on_host,
                 hdr,
                 ten_bit_sdr: false,
                 audio: audio_cfg,
@@ -539,8 +675,9 @@ pub fn spawn_launch(
             platform.log(
                 0,
                 &format!(
-                    "STREAM http {verb} host={} ({}) app={} ({}) {width}x{height}@{fps} bitrate={bitrate_kbps}kbps sync={} confirm_replace={}",
-                    args.host_name, args.address, args.app_name, args.app_id, sync.label(), args.confirm_replace
+                    "STREAM http {verb} host={} ({}) app={} ({}) {width}x{height}@{fps} bitrate={bitrate_kbps}kbps sync={} pc_speakers={} confirm_replace={}",
+                    args.host_name, args.address, args.app_name, args.app_id, sync.label(),
+                    args.settings.play_audio_on_host, args.confirm_replace
                 ),
             );
 
@@ -659,7 +796,7 @@ pub fn spawn_launch(
 
             let codec = Arc::new(AtomicU32::new(0));
             let video_bytes_rx = Arc::new(AtomicU64::new(0));
-            let audio_packets_decoded = Arc::new(AtomicU64::new(0));
+            let audio_packets_received = Arc::new(AtomicU64::new(0));
             let decoder = Box::new(XboxVideoDecoder {
                 platform: platform.clone(),
                 codec: Arc::clone(&codec),
@@ -667,14 +804,20 @@ pub fn spawn_launch(
             });
             let audio = Box::new(XboxAudioRenderer {
                 platform: platform.clone(),
-                packets: Arc::clone(&audio_packets_decoded),
+                packets: Arc::clone(&audio_packets_received),
             });
             let listener = Arc::new(XboxListener {
                 platform: platform.clone(),
                 tx: tx.clone(),
+                motors: Mutex::default(),
             });
 
+            let _starting = slot.start();
+            if interrupt.is_interrupted() {
+                return;
+            }
             match Session::start(&host_info, session_cfg, decoder, audio, listener, &interrupt) {
+                Ok(session) if interrupt.is_interrupted() => session.stop(),
                 Ok(session) => {
                     let input = session.input_handle();
                     platform.request_display_mode(width, height, fps, hdr, vrr);
@@ -696,7 +839,7 @@ pub fn spawn_launch(
                         tearing_active: Arc::new(AtomicBool::new(false)),
                         video_bytes_rx,
                         presented_frames: Arc::new(AtomicU64::new(0)),
-                        audio_packets_decoded,
+                        audio_packets_received,
                         arrived_pads: Mutex::new(0),
                     })));
                 }
@@ -724,6 +867,55 @@ pub fn spawn_launch(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_stopping_stream_leaves_the_caller_free_and_holds_the_next_start() {
+        let slot = Arc::new(StreamSlot::default());
+        let (release, released) = std::sync::mpsc::channel::<()>();
+        let stopped = Arc::new(AtomicBool::new(false));
+        let flag = Arc::clone(&stopped);
+        slot.stop_in_background(move || {
+            let _ = released.recv();
+            flag.store(true, Ordering::SeqCst);
+        });
+        let next = std::thread::spawn({
+            let (slot, stopped) = (Arc::clone(&slot), Arc::clone(&stopped));
+            move || {
+                let _starting = slot.start();
+                stopped.load(Ordering::SeqCst)
+            }
+        });
+        std::thread::sleep(Duration::from_millis(30));
+        assert!(!next.is_finished(), "the next stream must wait for the decoder");
+        release.send(()).unwrap();
+        assert!(next.join().unwrap());
+        slot.drain();
+    }
+
+    #[test]
+    fn missing_sound_is_traced_to_where_it_stops() {
+        let find = AudioProblem::find;
+        let fine = AudioHealth { decoded_packets: 9_000, audible_packets: 5, playing: true };
+        let silent = AudioHealth { audible_packets: 0, ..fine };
+        let stuck = AudioHealth { playing: false, ..fine };
+        let none = AudioHealth::default();
+        assert_eq!(find(60.0, 9_000, &fine), None);
+        assert_eq!(find(5.0, 0, &none), None, "still starting");
+        assert_eq!(find(12.0, 0, &none), Some(AudioProblem::NothingReceived));
+        assert_eq!(find(12.0, 900, &silent), None, "a quiet loading screen");
+        assert_eq!(find(45.0, 9_000, &silent), Some(AudioProblem::PcSilent));
+        assert_eq!(find(45.0, 9_000, &stuck), Some(AudioProblem::NotPlaying));
+        assert_eq!(find(45.0, 9_000, &none), Some(AudioProblem::NotPlaying));
+    }
+
+    #[test]
+    fn trigger_and_main_rumble_do_not_stop_each_other() {
+        let mut motors = [Motors::default(); 4];
+        assert_eq!(set_motor_pair(&mut motors, 1, 0, [10, 20]), Some([10, 20, 0, 0]));
+        assert_eq!(set_motor_pair(&mut motors, 1, 2, [30, 40]), Some([10, 20, 30, 40]));
+        assert_eq!(set_motor_pair(&mut motors, 1, 0, [0, 0]), Some([0, 0, 30, 40]));
+        assert_eq!(set_motor_pair(&mut motors, 4, 0, [1, 1]), None);
+    }
 
     #[test]
     fn resolve_stream_params_uses_lan_auto_bitrates() {

@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-only
-//! Simplified 11-row Xbox Settings model mapped onto `nightjar-desktop-config::Settings`.
+//! Simplified 12-row Xbox Settings model mapped onto `nightjar-desktop-config::Settings`.
 
 use nightjar_desktop_config::config::{AudioChannels, Settings};
 
@@ -37,14 +37,15 @@ pub enum SettingId {
     Hdr = 4,
     DisplaySync = 5,
     Audio = 6,
-    StreamStats = 7,
-    Deadzone = 8,
-    Vibration = 9,
-    UiSounds = 10,
+    PcSpeakers = 7,
+    StreamStats = 8,
+    Deadzone = 9,
+    Vibration = 10,
+    UiSounds = 11,
 }
 
 impl SettingId {
-    pub const ALL: [SettingId; 11] = [
+    pub const ALL: [SettingId; 12] = [
         SettingId::Preset,
         SettingId::Resolution,
         SettingId::FrameRate,
@@ -52,6 +53,7 @@ impl SettingId {
         SettingId::Hdr,
         SettingId::DisplaySync,
         SettingId::Audio,
+        SettingId::PcSpeakers,
         SettingId::StreamStats,
         SettingId::Deadzone,
         SettingId::Vibration,
@@ -76,6 +78,7 @@ impl SettingId {
             SettingId::Hdr => "HDR",
             SettingId::DisplaySync => "Display sync",
             SettingId::Audio => "Audio",
+            SettingId::PcSpeakers => "PC speakers",
             SettingId::StreamStats => "Stream statistics",
             SettingId::Deadzone => "Stick dead zone",
             SettingId::Vibration => "Vibration",
@@ -234,6 +237,7 @@ pub fn setting_value(id: SettingId, s: &Settings, d: &XjarDisplayInfo) -> String
             AudioChannels::Surround71 | AudioChannels::Surround714 => "7.1 Surround".into(),
             _ => "Stereo".into(),
         },
+        SettingId::PcSpeakers => if s.play_audio_on_host { "On" } else { "Muted" }.into(),
         SettingId::StreamStats => if s.overlay { "Shown" } else { "Hidden" }.into(),
         SettingId::Deadzone => format!("{}%", s.deadzone.clamp(0, 30)),
         SettingId::Vibration => if !s.disable_rumble { "On" } else { "Off" }.into(),
@@ -280,6 +284,9 @@ pub fn setting_help(id: SettingId, s: &Settings, d: &XjarDisplayInfo) -> String 
         },
         SettingId::Audio => {
             "Choose stereo or surround sound. Surround automatically switches to stereo if your TV only supports stereo.".into()
+        }
+        SettingId::PcSpeakers => {
+            "Muted plays sound only on your Xbox. If games stream without sound, try On: the PC keeps its own speakers and streams what they play.".into()
         }
         SettingId::StreamStats => {
             "Shows a small live bar with frame rate, delay, and bitrate while playing.".into()
@@ -376,6 +383,10 @@ pub fn cycle_setting(s: &mut Settings, id: SettingId, dir: i32, d: &XjarDisplayI
                 _ => 0,
             };
             s.audio = list[(cur + step).rem_euclid(list.len() as isize) as usize];
+            true
+        }
+        SettingId::PcSpeakers => {
+            s.play_audio_on_host = !s.play_audio_on_host;
             true
         }
         SettingId::StreamStats => {

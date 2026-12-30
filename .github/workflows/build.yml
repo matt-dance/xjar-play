@@ -21,6 +21,11 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - name: Run xjar-core unit tests
         run: cargo test -p xjar-core -- --nocapture
+      - name: Run audio playout test
+        run: |
+          c++ -std=c++20 -Wall -Wextra -Werror -fsanitize=address,undefined -Ixbox \
+            tests/audio_playout_test.cpp -o "$RUNNER_TEMP/audio_playout_test"
+          "$RUNNER_TEMP/audio_playout_test"
 
   xbox:
     name: xbox-msix

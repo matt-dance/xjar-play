@@ -55,8 +55,11 @@ void UiSounds::init() {
     for (unsigned i = 1; i < kCueCount; ++i) {
         if (kFiles[i] && loadWavPcm(xjar::appFile(kFiles[i]), clips_[i])) ++loaded;
     }
-    if (!loaded) return;
+    if (loaded) (void)open();
+}
 
+bool UiSounds::open() noexcept {
+    deviceLost_.store(false, std::memory_order_release);
     WAVEFORMATEX format{};
     format.wFormatTag = WAVE_FORMAT_PCM;
     format.nChannels = 2;
@@ -66,6 +69,7 @@ void UiSounds::init() {
     format.nAvgBytesPerSec = 48000 * 4;
 
     HRESULT hr = XAudio2Create(engine_.put(), 0, XAUDIO2_DEFAULT_PROCESSOR);
+    if (SUCCEEDED(hr)) hr = engine_->RegisterForCallbacks(this);
     if (SUCCEEDED(hr)) hr = engine_->CreateMasteringVoice(&master_, 2, 48000);
     if (SUCCEEDED(hr)) {
         for (unsigned i = 0; i < kVoiceCount; ++i) {
@@ -78,14 +82,20 @@ void UiSounds::init() {
         std::snprintf(note, sizeof(note), "UI-AUDIO XAudio2 init failed hr=0x%08lx",
             static_cast<unsigned long>(hr));
         xjar::logNote(note);
-        shutdown();
-        return;
+        close();
+        return false;
     }
     ready_ = true;
+    return true;
 }
 
 void UiSounds::play(std::uint32_t cue) noexcept {
-    if (!ready_ || !cue || cue >= kCueCount || clips_[cue].empty()) return;
+    if (!cue || cue >= kCueCount || clips_[cue].empty()) return;
+    if (deviceLost_.load(std::memory_order_acquire)) {
+        close();
+        if (!open()) deviceLost_.store(true, std::memory_order_release);
+    }
+    if (!ready_) return;
     IXAudio2SourceVoice* target = nullptr;
     for (unsigned i = 0; i < kVoiceCount; ++i) {
         auto* v = voices_[(nextVoice_ + i) % kVoiceCount];
@@ -129,6 +139,11 @@ void UiSounds::resume() noexcept {
 }
 
 void UiSounds::shutdown() noexcept {
+    close();
+    for (auto& c : clips_) c.clear();
+}
+
+void UiSounds::close() noexcept {
     ready_ = false;
     for (auto& v : voices_) {
         if (v) {
@@ -141,6 +156,8 @@ void UiSounds::shutdown() noexcept {
         master_->DestroyVoice();
         master_ = nullptr;
     }
-    engine_ = nullptr;
-    for (auto& c : clips_) c.clear();
+    if (engine_) {
+        engine_->UnregisterForCallbacks(this);
+        engine_ = nullptr;
+    }
 }

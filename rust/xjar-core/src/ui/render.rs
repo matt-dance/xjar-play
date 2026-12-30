@@ -937,7 +937,7 @@ fn draw_settings(p: &Painter, snap: &UiSnapshot<'_>, motion: &mut UiMotion) {
     fill(p, TRAY, PANEL_RADIUS, alpha(PANEL, 0.92));
     stroke(p, TRAY, PANEL_RADIUS, 1.5, ink_alpha(0.10));
 
-    let row_h = 54.0;
+    let row_h = 50.0;
     let list_w = 1072.0;
     let mut ys = [0.0f32; SettingId::ALL.len()];
     let mut y = 148.0;
@@ -1431,6 +1431,8 @@ pub fn draw_stream_overlay(
     } else if ov.hold_progress_step > 0 && !ov.quick_menu_open {
         let prog = (ov.hold_progress_step as f32) / 60.0;
         top_pill(p, "Hold View + Menu for Quick Menu", Some(prog), WARN);
+    } else if let Some(problem) = ov.audio_notice {
+        top_pill(p, problem.notice(), None, WARN);
     }
 }
 
@@ -1575,6 +1577,11 @@ fn draw_quick_menu(
                 chevron(p, end + 24.0, br.center().y, 1, ACCENT);
             }
         }
+    }
+
+    if let Some(problem) = ov.audio_problem {
+        let line = format!("Sound    {}", problem.label());
+        text_ellipsis(p, &line, Rect::from_min_size(pos2(x + 42.0, y + h - 186.0), vec2(inner, 34.0)), font_small(), WARN, Align2::LEFT_CENTER);
     }
 
     // Bottom live Stream + HDMI + VRR verification lines.

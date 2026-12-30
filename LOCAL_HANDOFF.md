@@ -9,7 +9,7 @@ This guide brings you up to speed to debug the remaining Xbox streaming issues (
 - **Repository**: `matt-dance/xjar-play` (private, branch `main`, license `GPL-3.0-only`)
 - **Reference sibling repo**: `matt-dance/xnow-play` (proven Xbox shell, pull-model XAudio2, D3D11VA decode, and DXGI swapchain patterns)
 - **Architecture**:
-  - `rust/xjar-core/`: Rust FFI static library (`xjar_core.lib`) wrapping `nightjar/client` (`nightjar-core`) + simplified `egui` TV UI (11 Xbox-focused settings).
+  - `rust/xjar-core/`: Rust FFI static library (`xjar_core.lib`) wrapping `nightjar/client` (`nightjar-core`) + simplified `egui` TV UI (12 Xbox-focused settings).
   - `xbox/`: Thin C++/WinRT UWP shell (D3D11 renderer + egui painter, D3D11VA zero-copy FFmpeg hardware video decoder, Opus multistream + XAudio2 audio output, UI sounds, Gamepad/Keyboard input, `xjar.log` diagnostics).
 - **Controller shortcuts** (do not break):
   - **Hold View + Menu (2 s)**: Open/close Quick Menu
@@ -51,6 +51,14 @@ This guide brings you up to speed to debug the remaining Xbox streaming issues (
 
 ---
 
+### After Build #11
+
+- **Audio output** is now one XAudio2 engine per stream, built on one thread as in `xnow-play` (Build #11's persistent UI-thread engine is gone). It reopens on `OnCriticalError`, when the default audio device changes, or when the device takes no block for 500 ms. Look for `AUDIO device lost, reopening:`, `AUDIO device stalled, reopening:`, and `reopens=` in `xjar.log`.
+- **The app names the missing layer itself**: a pill in the stream, a `Sound` line in the Quick Menu, and `STREAM audio problem: ...` in the log (`PC sends no audio`, `PC is silent`, or `Xbox cannot play it`).
+- **Settings > PC speakers** sends `localAudioPlayMode=1`, so the host captures its normal playback device rather than its virtual sink. Builds #9-#11 always sent `0`. Try it first when the log says `PC is silent`.
+
+---
+
 ## 3. Open Issues to Finish Locally
 
 1. **Missing game audio**: UI sounds work on Xbox, but game audio was silent across 2 different games in both Build #8 (push-model XAudio2) and Builds #9–#10 (pull-model XAudio2). Test Build #11 first (COM MTA fix may already help); if still silent, the new `AUDIO health` line + host log will pinpoint the exact layer immediately.
@@ -85,9 +93,9 @@ First check which host server is actually running (Sunshine, Apollo, or Rubyligh
 |---|---|---|
 | `aud_rx=0` or no `Received first audio packet` | Host is not sending UDP audio, or firewall / host audio capture failed | Check host log for WASAPI / virtual audio sink errors and verify UDP audio port is allowed in Windows Firewall. |
 | `aud_rx > 0` and (`aud_dec_fail > 0` or `aud_inv > 0`) | Encryption / AEAD or RTP framing mismatch between host and `nightjar-core` | Compare `STREAM audio_init` & `STREAM launch` (`enc=`) against host cipher/AEAD negotiation logs. |
-| `decoded > 0`, `audible=0`, `peak=0` | **Host is streaming digital silence** | Check Windows playback device while streaming, virtual audio sink (Steam Streaming Speakers / Virtual Audio Cable / Sunshine or Apollo sink), and whether the game is routed to laptop speakers instead of the capture sink. |
-| `decoded > 0`, `audible > 0`, `cb_end=0` | **XAudio2 source voice is not pumping callbacks on Xbox** (likely UI-thread ASTA `IXAudio2` vs background MTA `CreateSourceVoice`, or dual-engine conflict with `UiSounds`) | Either create `AudioOutput`'s `IXAudio2` + mastering voice + source voice **all on the same stream thread** (matching `xnow-play`), or share `UiSounds`'s single `IXAudio2` engine (creating/owning the voice on one thread). |
-| `decoded > 0`, `audible > 0`, `cb_end > 0`, `primed=1`, still silent | Voice is running and decoding non-zero audio, yet Xbox outputs nothing | Check `STREAM audio_init` (`out=` channels vs Xbox audio output mode — Stereo vs 5.1/7.1), try sharing `UiSounds`'s `IXAudio2` engine, and verify Xbox audio output / HDMI settings. |
+| `decoded > 0`, `audible=0`, `peak=0` | **Host is streaming digital silence** | Turn on **Settings > PC speakers** and restart the stream. If that is still silent, check Windows playback device while streaming, virtual audio sink (Steam Streaming Speakers / Virtual Audio Cable / Sunshine or Apollo sink), and whether the game is routed to laptop speakers instead of the capture sink. |
+| `decoded > 0`, `audible > 0`, `cb_end=0` or `reopens` keeps rising | **XAudio2 source voice is not pumping callbacks on Xbox** (possibly a dual-engine conflict with `UiSounds`) | Share `UiSounds`'s single `IXAudio2` engine (creating/owning the voice on one thread). |
+| `decoded > 0`, `audible > 0`, `cb_end > 0`, `primed > 0`, still silent | Voice is running and decoding non-zero audio, yet Xbox outputs nothing | Check `STREAM audio_init` (`out=` channels vs Xbox audio output mode — Stereo vs 5.1/7.1), try sharing `UiSounds`'s `IXAudio2` engine, and verify Xbox audio output / HDMI settings. |
 
 ### B. Hitching / Lag Spikes (`xjar.log`: `STREAM stats`, `DECODER ...`, `Audio arrival over 10 s`)
 

@@ -101,7 +101,7 @@ typedef struct XjarCallbacks {
     void (*audio_play)(void *user, const uint8_t *opus_data, size_t len);
     void (*audio_stop)(void *user);
 
-    // Controller vibration (called from control thread).
+    // Controller vibration: the full state of all four motors (called from control thread).
     void (*rumble)(void *user, uint16_t controller_index, uint16_t low_freq, uint16_t high_freq,
                    uint16_t left_trigger, uint16_t right_trigger);
 
@@ -204,6 +204,10 @@ void xjar_push_mouse_scroll(XjarEngine *engine, int16_t delta);
 
 // Stream presentation feedback from Xbox renderer
 void xjar_note_frame_presented(XjarEngine *engine, uint32_t render_us, bool hdr_active, bool tearing_active);
+
+// Playout state of the running stream, about once a second (UI thread). `audible_packets` counts
+// the decoded packets that were not digital silence.
+void xjar_note_audio(XjarEngine *engine, uint64_t decoded_packets, uint64_t audible_packets, bool playing);
 
 // Frame step (UI thread): runs XJAR TV UI / stream overlay and fills out_frame.
 bool xjar_tick(XjarEngine *engine, uint32_t screen_width, uint32_t screen_height,

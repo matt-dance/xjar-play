@@ -472,6 +472,8 @@ Renderer::DrawResult Renderer::drawVideo(VideoDecoder& decoder, bool& fullViewpo
     } else if (!hdrOutput_) {
         flags |= (1u << 9);
     }
+    // Sharper than bilinear when a 1080p or 1440p stream fills a larger screen.
+    if (outW > static_cast<float>(current_->width) * 1.01f) flags |= (1u << 11);
     dc.flags = flags;
     dc.sdrWhite = 200.0f;
     dc.colorScale = 1.0f;
@@ -519,7 +521,7 @@ Renderer::DrawResult Renderer::drawVideo(VideoDecoder& decoder, bool& fullViewpo
 }
 
 void Renderer::trim() noexcept {
+    // The UI textures stay: egui uploads its font atlas once and would not send it again.
     hasDirectCb_ = false;
-    if (egui_) egui_->clearTextures();
     if (auto d = device_.try_as<IDXGIDevice3>()) d->Trim();
 }
