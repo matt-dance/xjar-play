@@ -45,10 +45,10 @@ pub const WARN: Color32 = Color32::from_rgb(255, 204, 87);      // #FFCC57
 pub const DANGER: Color32 = Color32::from_rgb(209, 56, 61);     // #D1383D
 pub const BLACK: Color32 = Color32::BLACK;
 
-pub const FIGTREE: &[u8] = include_bytes!("../../../../nightjar/desktop/assets/Figtree-400.ttf");
+pub const FIGTREE: &[u8] = include_bytes!("../../../../assets/fonts/Figtree-400.ttf");
 pub const FIGTREE_SEMIBOLD: &[u8] =
-    include_bytes!("../../../../nightjar/desktop/assets/Figtree-600.ttf");
-pub const FIGTREE_BOLD: &[u8] = include_bytes!("../../../../nightjar/desktop/assets/Figtree-700.ttf");
+    include_bytes!("../../../../assets/fonts/Figtree-600.ttf");
+pub const FIGTREE_BOLD: &[u8] = include_bytes!("../../../../assets/fonts/Figtree-700.ttf");
 
 pub fn alpha(c: Color32, a: f32) -> Color32 {
     let byte = (a.clamp(0.0, 1.0) * 255.0).round() as u8;

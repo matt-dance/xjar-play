@@ -1,0 +1,76 @@
+name: Bug report
+description: Report a crash, audio/video problem, or UI bug in XJAR Play
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for reporting a bug! Before opening an issue, please check [docs/TROUBLESHOOTING.md](https://github.com/matt-dance/xjar-play/blob/main/docs/TROUBLESHOOTING.md) for common audio, VRR, and HDR fixes.
+
+  - type: input
+    id: version
+    attributes:
+      label: XJAR Play version / build
+      description: Release tag (e.g. v0.1.0) or CI run number
+      placeholder: v0.1.0
+    validations:
+      required: true
+
+  - type: dropdown
+    id: console
+    attributes:
+      label: Xbox console
+      options:
+        - Xbox Series X
+        - Xbox Series S
+        - Xbox One X / S / Original
+    validations:
+      required: true
+
+  - type: input
+    id: host
+    attributes:
+      label: Streaming host software & version
+      description: Sunshine, Apollo, Rubylight, or other host + version and OS
+      placeholder: "Sunshine v0.23.1 on Windows 11 (RTX 4070)"
+    validations:
+      required: true
+
+  - type: dropdown
+    id: network
+    attributes:
+      label: Network connection
+      options:
+        - Wired Ethernet (both Xbox and PC)
+        - Wired Xbox, Wi-Fi PC
+        - Wi-Fi Xbox, Wired PC
+        - Wi-Fi (both Xbox and PC)
+    validations:
+      required: true
+
+  - type: textarea
+    id: description
+    attributes:
+      label: What happened?
+      description: Describe the issue and what you expected to happen.
+    validations:
+      required: true
+
+  - type: textarea
+    id: repro
+    attributes:
+      label: Steps to reproduce
+      placeholder: |
+        1. Launch XJAR Play on Xbox
+        2. Start streaming...
+        3. Observe...
+    validations:
+      required: true
+
+  - type: textarea
+    id: logs
+    attributes:
+      label: Diagnostic logs (`xjar.log` and host log)
+      description: |
+        Download `LocalAppData\XJAR\LocalState\xjar.log` from Xbox Device Portal (`https://<xbox-ip>:11443`) and paste relevant excerpts or attach the file below.
+      render: text
