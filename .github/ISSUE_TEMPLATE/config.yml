@@ -1,0 +1,8 @@
+blank_issues_enabled: true
+contact_links:
+  - name: Troubleshooting & Logs Guide
+    url: https://github.com/matt-dance/xjar-play/blob/main/docs/TROUBLESHOOTING.md
+    about: Check common fixes for missing audio, Wi-Fi hitching, HDR10, and VRR before opening an issue.
+  - name: Security Vulnerability Reporting
+    url: https://github.com/matt-dance/xjar-play/security/advisories/new
+    about: Please report security issues privately instead of opening a public issue.

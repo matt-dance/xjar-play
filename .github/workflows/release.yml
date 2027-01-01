@@ -1,0 +1,236 @@
+name: release
+on:
+  push:
+    tags:
+      - 'v*'
+permissions:
+  contents: read
+
+jobs:
+  rust-tests:
+    name: rust-core-tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Run xjar-core unit tests
+        run: cargo test -p xjar-core -- --nocapture
+      - name: Run audio playout test
+        run: |
+          c++ -std=c++20 -Wall -Wextra -Werror -fsanitize=address,undefined -Ixbox \
+            tests/audio_playout_test.cpp -o "$RUNNER_TEMP/audio_playout_test"
+          "$RUNNER_TEMP/audio_playout_test"
+
+  xbox:
+    name: xbox-msix-release
+    runs-on: windows-2022
+    timeout-minutes: 90
+    defaults:
+      run:
+        shell: pwsh
+    env:
+      VCPKG_DEFAULT_BINARY_CACHE: ${{ github.workspace }}\.vcpkg-cache
+      VCPKG_DISABLE_METRICS: 1
+      CARGO_TERM_COLOR: always
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Derive MSIX version from tag
+        id: ver
+        run: |
+          $tag = "${{ github.ref_name }}"
+          if ($tag -notmatch '^v([0-9]+)\.([0-9]+)\.([0-9]+)(?:-(.+))?$') {
+            throw "Release tag '$tag' must match vMAJOR.MINOR.PATCH (optional -prerelease suffix)"
+          }
+          $major = [int]$Matches[1]
+          $minor = [int]$Matches[2]
+          $patch = [int]$Matches[3]
+          if ($major -gt 65535 -or $minor -gt 65535 -or $patch -gt 65535) {
+            throw "Version components must fit in 0..65535 for AppxManifest"
+          }
+          $appxVersion = "$major.$minor.$patch.0"
+          $xjarVersion = $tag.TrimStart('v')
+          $prerelease = if ($Matches[4]) { 'true' } else { 'false' }
+          "appx_version=$appxVersion" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+          "xjar_version=$xjarVersion" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+          "prerelease=$prerelease" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+          Write-Host "Tag: $tag -> APPX_VERSION=$appxVersion, XJAR_VERSION=$xjarVersion, prerelease=$prerelease"
+
+      - name: Install Nightly Rust + rust-src for Tier-3 x86_64-uwp-windows-msvc
+        run: |
+          rustup toolchain install nightly --profile minimal --component rust-src
+          rustup default nightly
+          rustc --version
+          cargo --version
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: uwp-nightly
+          cache-on-failure: true
+
+      - name: Build xjar_core.lib for x86_64-uwp-windows-msvc
+        run: |
+          $env:XJAR_VERSION = "${{ steps.ver.outputs.xjar_version }}"
+          cargo +nightly build -Z build-std=std,panic_abort --target x86_64-uwp-windows-msvc --release -p xjar-core
+          if ($LASTEXITCODE) { exit 1 }
+          $lib = Resolve-Path "target\x86_64-uwp-windows-msvc\release\xjar_core.lib"
+          if (!(Test-Path $lib)) { throw "xjar_core.lib was not produced" }
+
+      - name: Prepare vcpkg at manifest baseline
+        run: |
+          New-Item -ItemType Directory -Force $env:VCPKG_DEFAULT_BINARY_CACHE | Out-Null
+          $baseline = (Get-Content vcpkg.json | ConvertFrom-Json).'builtin-baseline'
+          git -C $env:VCPKG_INSTALLATION_ROOT fetch -q origin $baseline
+          git -C $env:VCPKG_INSTALLATION_ROOT checkout -q -f $baseline
+          & "$env:VCPKG_INSTALLATION_ROOT\bootstrap-vcpkg.bat" -disableMetrics
+
+      - uses: actions/cache/restore@v4
+        id: vcpkg-cache
+        with:
+          path: .vcpkg-cache
+          key: vcpkg-x64-uwp-release-${{ hashFiles('vcpkg.json', 'vcpkg-overlays/**', 'triplets/**') }}
+          restore-keys: vcpkg-x64-uwp-release-
+
+      - name: Install vcpkg UWP dependencies (Opus + FFmpeg)
+        id: vcpkg-deps
+        run: |
+          & "$env:VCPKG_INSTALLATION_ROOT\vcpkg.exe" install --triplet x64-uwp-release --overlay-triplets=triplets --x-install-root=vcpkg_installed
+          if ($LASTEXITCODE) {
+            Get-ChildItem "$env:VCPKG_INSTALLATION_ROOT\buildtrees\*\*-err.log","$env:VCPKG_INSTALLATION_ROOT\buildtrees\*\*-out.log" |
+              Where-Object Length -gt 0 | Sort-Object LastWriteTime | Select-Object -Last 3 |
+              ForEach-Object { "==== $_"; Get-Content $_ -Tail 60 }
+            exit 1
+          }
+
+      - uses: actions/cache/save@v4
+        if: always() && steps.vcpkg-deps.outcome == 'success' && steps.vcpkg-cache.outputs.cache-hit != 'true'
+        with:
+          path: .vcpkg-cache
+          key: ${{ steps.vcpkg-cache.outputs.cache-primary-key }}
+
+      - name: Configure Xbox UWP CMake project
+        run: |
+          $coreLib = (Resolve-Path "target\x86_64-uwp-windows-msvc\release\xjar_core.lib").Path -replace '\\', '/'
+          cmake -S . -B build -G "Visual Studio 17 2022" -A x64 `
+            "-DCMAKE_SYSTEM_NAME=WindowsStore" `
+            "-DCMAKE_SYSTEM_VERSION=10.0.26100.0" `
+            "-DCMAKE_VS_WINDOWS_TARGET_PLATFORM_MIN_VERSION=10.0.17763.0" `
+            "-DAPPX_VERSION=${{ steps.ver.outputs.appx_version }}" `
+            "-DXJAR_CORE_LIB=$coreLib" `
+            "-DCMAKE_TOOLCHAIN_FILE=$env:VCPKG_INSTALLATION_ROOT/scripts/buildsystems/vcpkg.cmake" `
+            "-DVCPKG_TARGET_TRIPLET=x64-uwp-release" `
+            "-DVCPKG_OVERLAY_TRIPLETS=$PWD/triplets" `
+            "-DVCPKG_MANIFEST_INSTALL=OFF" `
+            "-DVCPKG_INSTALLED_DIR=$PWD/vcpkg_installed"
+          if ($LASTEXITCODE) { exit 1 }
+
+      - name: Build, verify, and package Xbox MSIX release assets
+        run: |
+          $cert = New-SelfSignedCertificate -Type Custom -Subject 'CN=XJAR' -KeyUsage DigitalSignature `
+            -CertStoreLocation Cert:\CurrentUser\My `
+            -TextExtension @('2.5.29.37={text}1.3.6.1.5.5.7.3.3','2.5.29.19={text}')
+          $password = [guid]::NewGuid().ToString()
+          Export-PfxCertificate -Cert $cert -FilePath "$env:RUNNER_TEMP\xjar.pfx" `
+            -Password (ConvertTo-SecureString $password -AsPlainText -Force) | Out-Null
+
+          cmake --build build --config Release --parallel -- `
+            /p:GenerateAppxPackageOnBuild=true `
+            /p:UapAppxPackageBuildMode=SideloadOnly `
+            /p:AppxBundle=Never `
+            "/p:AppxPackageDir=$PWD\out\" `
+            /p:AppxPackageSigningEnabled=true `
+            "/p:PackageCertificateKeyFile=$env:RUNNER_TEMP\xjar.pfx" `
+            "/p:PackageCertificatePassword=$password"
+          $buildExit = $LASTEXITCODE
+          Remove-Item -ErrorAction SilentlyContinue "$env:RUNNER_TEMP\xjar.pfx"
+          if ($buildExit) { exit 1 }
+
+          $package = Get-ChildItem out -Recurse -Include *.msix, *.appx |
+            Where-Object FullName -notmatch '\\Dependencies\\' | Select-Object -First 1
+          if (!$package) { throw 'No MSIX/APPX package was produced' }
+
+          # Verify manifest and required bundle entries
+          Add-Type -A System.IO.Compression.FileSystem
+          $zip = [IO.Compression.ZipFile]::OpenRead($package.FullName)
+          $names = $zip.Entries.FullName
+          foreach ($need in 'XJAR.exe', 'LICENSES.txt', 'AppxManifest.xml', 'AppxSignature.p7x') {
+            if ($names -notcontains $need) { throw "Package is missing $need" }
+          }
+          $manifest = [IO.StreamReader]::new($zip.GetEntry('AppxManifest.xml').Open()).ReadToEnd()
+          $zip.Dispose()
+          if ($manifest -notmatch 'MinVersion="10\.0\.17763\.0"') {
+            throw 'The build raised MinVersion above 10.0.17763.0'
+          }
+          if ($manifest -notmatch '<Identity Name="XJAR" Publisher="CN=XJAR"') {
+            throw 'Unexpected package Identity/Publisher in AppxManifest.xml'
+          }
+
+          # Verify strict UWP import table (zero desktop Win32 DLLs)
+          $exe = Get-ChildItem build -Recurse -Filter XJAR.exe | Select-Object -First 1
+          if (!$exe) { throw 'Built XJAR.exe not found under build/' }
+          $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+          $vsPath = & $vswhere -latest -products * -property installationPath
+          $dumpbin = Get-ChildItem "$vsPath\VC\Tools\MSVC" -Recurse -Filter dumpbin.exe |
+            Where-Object FullName -match 'Hostx64\\x64' | Select-Object -First 1
+          if (!$dumpbin) { throw 'dumpbin.exe not found' }
+          $imports = & $dumpbin.FullName /IMPORTS $exe.FullName
+          $dlls = ($imports | Select-String -Pattern '^\s+([A-Za-z0-9._-]+\.dll)\s*$' |
+            ForEach-Object { $_.Matches.Groups[1].Value }) | Sort-Object -Unique
+          $forbidden = @('KERNEL32.dll', 'ADVAPI32.dll', 'SHELL32.dll', 'USER32.dll', 'IPHLPAPI.dll', 'USERENV.dll', 'GDI32.dll')
+          $bad = $dlls | Where-Object { $d = $_.ToUpperInvariant(); $forbidden | Where-Object { $_.ToUpperInvariant() -eq $d } }
+          if ($bad) {
+            throw "UWP compliance violation! Forbidden desktop DLL(s) imported: $($bad -join ', ')"
+          }
+
+          New-Item -ItemType Directory -Force release-assets | Out-Null
+          Copy-Item $package.FullName release-assets\XJAR-Play.msix
+          Get-ChildItem out -Recurse -Include *VCLibs*.appx, *VCLibs*.msix |
+            Where-Object FullName -match '\\x64\\' | Copy-Item -Destination release-assets
+
+          # Generate SHA256SUMS.txt
+          $checksumLines = Get-ChildItem release-assets -File | Sort-Object Name | ForEach-Object {
+            $hash = (Get-FileHash -Algorithm SHA256 -Path $_.FullName).Hash.ToLowerInvariant()
+            "$hash  $($_.Name)"
+          }
+          $checksumLines | Set-Content -Path release-assets\SHA256SUMS.txt -Encoding ascii
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-assets
+          path: release-assets
+          if-no-files-found: error
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: XJAR-map-${{ github.ref_name }}
+          path: build/xbox/XJAR.map
+          if-no-files-found: error
+
+  publish-release:
+    name: publish-github-release
+    needs: [rust-tests, xbox]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: release-assets
+          path: release-assets
+      - name: Create GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          PRERELEASE_FLAG=""
+          if [[ "$TAG" == *-* ]]; then
+            PRERELEASE_FLAG="--prerelease"
+          fi
+          gh release create "$TAG" release-assets/* \
+            --title "XJAR Play $TAG" \
+            --generate-notes \
+            $PRERELEASE_FLAG

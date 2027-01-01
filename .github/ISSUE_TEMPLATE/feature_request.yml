@@ -1,0 +1,25 @@
+name: Feature request
+description: Suggest an improvement or new feature for XJAR Play
+labels: ["enhancement"]
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem or use case
+      description: What problem does this solve, or what Xbox streaming scenario would it improve?
+    validations:
+      required: true
+
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed solution
+      description: Describe how you envision this working in XJAR Play.
+    validations:
+      required: true
+
+  - type: textarea
+    id: context
+    attributes:
+      label: Additional context
+      description: Console model, display setup (4K/120Hz/HDR/VRR), or references to host features.
